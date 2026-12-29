@@ -9,7 +9,7 @@ Low-memory Rust rewrite of `opencode2api`: a headless OpenAI- and Anthropic-comp
 - `InFlightGuard` draining (no mid-stream cut on `429`), `UdpLease` exclusive relay leasing, 15s keepalive, healthy-exit-first routing, and `429` refill jitter.
 - Paired with loopback `bun_tls_relay.js` (`2.8 KB`) to preserve Bun's TLS JA4 fingerprint.
 - Auto-merges required OpenCode v2 tools and retries transparently on `429`, `5xx`, and `RegionError` before the first SSE chunk.
-- Includes `scripts/` proxy-farming pipeline (`harvest_v2ray.py`, `refresh_vless_pool.py`, `rescan_udp_proxies.py`, `setup.sh`).
+- Includes `scripts/` proxy-farming pipeline (`harvest_v2ray.py`, `refresh_vless_pool.py`, `rescan_udp_proxies.py`, `setup.sh`, `setup.ps1`).
 
 ## Go vs Rust (Measured on 1.8 GiB ARM64 STB)
 
@@ -22,6 +22,13 @@ Low-memory Rust rewrite of `opencode2api`: a headless OpenAI- and Anthropic-comp
 | **Load RAM** | `~367 MB` RSS (`131%` CPU, avail `460 MiB`) | **`~133 MB`** (507/512 WARP tunnels) |
 | **Companion `bun-tls-relay`** | Not used (single process) | **`~54 MB`** |
 | **Combined total** | **`~367 MB`** | **`~187 MB`** (avail `~721–737 MiB`) |
+
+## Upgrades Over Upstream Go
+
+Upstream Go already supports proxy pooling and WARP rotation; this repo adds:
+- **Built-in VLESS/VMess/Trojan/SS + UDP proxy farming:** `harvest_v2ray.py`, `refresh_vless_pool.py`, and `rescan_udp_proxies.py` automatically fetch, validate, probe real SOCKS5 `UDP ASSOCIATE`, and build/refresh the `sing-box` pool (no manual proxy hunting required).
+- **One-command cross-platform setup (`setup.sh` & `setup.ps1`):** pins & SHA256-verifies `bun`, `sing-box`, and `opencode2api-rs`, runs initial proxy farming, starts the relay + gateway, and configures `opencode.jsonc`.
+- **Much lower footprint & poison-safe runtime:** `13 MB → 2.9 MB` binary, `~129 MB → ~6.1 MB` start RAM, `~367 MB → ~133 MB` active load RAM (+ `~54 MB` Bun relay), and poison-safe `Mutex` handling.
 
 ## Quick Start (No 9Router Needed)
 
