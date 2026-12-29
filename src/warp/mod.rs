@@ -63,6 +63,16 @@ pub fn egress_block(addr: IpAddr) -> String {
     }
 }
 
+/// Extracts the IPv6 `/48` prefix key from a `/64` egress block string
+/// (e.g. `2a09:bac1:76a0:1234::/64` -> `2a09:bac1:76a0::/48`).
+pub fn prefix_48(block: &str) -> Option<String> {
+    let ip_part = block.split('/').next()?.trim();
+    let v6: Ipv6Addr = ip_part.parse().ok()?;
+    let seg = v6.segments();
+    let p48 = Ipv6Addr::new(seg[0], seg[1], seg[2], 0, 0, 0, 0, 0);
+    Some(format!("{p48}/48"))
+}
+
 /// Parses an address string that may include a CIDR suffix (e.g. `2a09:bac5:...::2/128`).
 pub fn parse_warp_address(value: &str) -> Option<IpAddr> {
     let trimmed = value.trim();

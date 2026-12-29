@@ -324,9 +324,14 @@ impl EgressPool {
     }
 
     pub fn mark_success(&self, proxy_url: &str) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.fail_counts.remove(proxy_url);
-        inner.healthy.insert(proxy_url.to_string());
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.fail_counts.remove(proxy_url);
+            inner.healthy.insert(proxy_url.to_string());
+        }
+        if let Some(ref pool) = self.warp_pool {
+            pool.record_success_by_proxy(proxy_url);
+        }
     }
 
     pub fn mark_cooldown(&self, proxy_url: &str, is_429: bool) {
@@ -1030,18 +1035,24 @@ async fn handle_inference(
     let upstream_base = state.cfg.upstream.anonymous.trim_end_matches('/');
     let url = format!("{upstream_base}{}", lane.path(upstream_base));
     let (egress_total, _) = state.egress.counts();
-    let max_attempts = if egress_total > 1 {
+    let warp_ready = state
+        .warp_pool
+        .as_ref()
+        .map(|p| p.ready_proxies().len())
+        .unwrap_or(0);
+    let effective_exits = warp_ready.max(egress_total);
+    let max_attempts = if effective_exits > 1 {
         state.cfg.retry.max_attempts.max(16).min(48)
     } else {
         state.cfg.retry.max_attempts.max(1)
     };
-    let target_header_secs = if payload_len >= 256 * 1024 { 25 } else { 18 };
+    let target_header_secs = if payload_len >= 256 * 1024 { 60 } else { 35 };
     let header_timeout = Duration::from_secs(
         state
             .cfg
             .performance
             .attempt_timeout_seconds
-            .clamp(10, target_header_secs),
+            .clamp(15, target_header_secs),
     );
 
     let mut last_status = StatusCode::BAD_GATEWAY;

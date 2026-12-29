@@ -1,6 +1,6 @@
 use crate::warp::registrar::{RegisterError, Registrar};
 use crate::warp::tunnel::{start_exit, StartedExit};
-use crate::warp::{egress_block, parse_warp_address, Registration, Stack};
+use crate::warp::{egress_block, parse_warp_address, prefix_48, Registration, Stack};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -12,6 +12,8 @@ use tokio::sync::Notify;
 use tracing::{info, warn};
 
 const EGRESS_COOLDOWN: Duration = Duration::from_secs(10 * 60);
+const PREFIX48_COOLDOWN: Duration = Duration::from_secs(10 * 60);
+const PREFIX48_429_THRESHOLD: u32 = 4;
 const DRAIN_HARD_CAP: Duration = Duration::from_secs(120);
 const UDP_FAIL_COOLDOWN: Duration = Duration::from_secs(10 * 60);
 const UDP_DUP_COOLDOWN: Duration = Duration::from_secs(3 * 60);
@@ -99,6 +101,7 @@ struct PoolInner {
     draining: Vec<DrainingExit>,
     reserved: HashSet<String>,
     cooling: HashMap<String, Instant>,
+    prefix48_streaks: HashMap<String, u32>,
     next_idx: usize,
     refilling: usize,
     refill_failures: usize,
@@ -166,6 +169,7 @@ impl WarpPool {
                 draining: Vec::new(),
                 reserved: HashSet::new(),
                 cooling: HashMap::new(),
+                prefix48_streaks: HashMap::new(),
                 next_idx: 0,
                 refilling: 0,
                 refill_failures: 0,
@@ -451,13 +455,22 @@ impl WarpPool {
                                     let pub_block = parse_warp_address(&exit.egress_ip)
                                         .map(egress_block);
                                     if let Some(ref pb) = pub_block {
-                                        if inner.reserved.contains(pb) || inner.cooling.contains_key(pb) {
+                                        let p48_cooling = prefix_48(pb)
+                                            .is_some_and(|p| inner.cooling.contains_key(&p));
+                                        if inner.reserved.contains(pb)
+                                            || inner.cooling.contains_key(pb)
+                                            || p48_cooling
+                                        {
                                             inner.duplicates_discarded += 1;
                                             inner.refill_failures += 1;
                                             if let Some(ref lease) = udp_lease {
                                                 lease.cool(UDP_DUP_COOLDOWN);
                                             }
-                                            warn!(egress_block = %pb, id = %reg.id, "discarding duplicate WARP public egress /64");
+                                            if p48_cooling {
+                                                warn!(egress_block = %pb, id = %reg.id, "discarding WARP exit in cooled /48 prefix");
+                                            } else {
+                                                warn!(egress_block = %pb, id = %reg.id, "discarding duplicate WARP public egress /64");
+                                            }
                                             None
                                         } else {
                                             Some((Some(exit.proxy_url.clone()), pub_block, Some(exit)))
@@ -611,6 +624,21 @@ impl WarpPool {
         Some(InFlightGuard(Arc::clone(&entry.in_flight)))
     }
 
+    pub fn record_success_by_proxy(&self, proxy_url: &str) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = inner
+            .active
+            .iter()
+            .find(|e| e.proxy_url.as_deref() == Some(proxy_url))
+        {
+            if let Some(ref pb) = entry.egress_block {
+                if let Some(p48) = prefix_48(pb) {
+                    inner.prefix48_streaks.remove(&p48);
+                }
+            }
+        }
+    }
+
     pub fn cool_exit_by_proxy(self: &Arc<Self>, proxy_url: &str, is_429: bool) -> bool {
         let removed = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -629,6 +657,19 @@ impl WarpPool {
                 };
                 if let Some(pb) = entry.egress_block {
                     inner.reserved.remove(&pb);
+                    if is_429 {
+                        if let Some(p48) = prefix_48(&pb) {
+                            let streak = inner.prefix48_streaks.entry(p48.clone()).or_insert(0);
+                            *streak = streak.saturating_add(1);
+                            if *streak >= PREFIX48_429_THRESHOLD {
+                                inner.prefix48_streaks.remove(&p48);
+                                inner
+                                    .cooling
+                                    .insert(p48.clone(), Instant::now() + PREFIX48_COOLDOWN);
+                                warn!(prefix = %p48, "cooling /48 prefix after consecutive 429s");
+                            }
+                        }
+                    }
                     inner.cooling.insert(pb, Instant::now() + cool_dur);
                 } else {
                     inner

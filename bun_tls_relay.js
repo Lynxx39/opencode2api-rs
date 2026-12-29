@@ -79,10 +79,15 @@ Bun.serve({
         resp = await fetch(targetUrl, retryOpts);
       }
       const outHeaders = new Headers();
-      const ct = resp.headers.get("content-type");
-      if (ct) outHeaders.set("content-type", ct);
-      const cc = resp.headers.get("cache-control");
-      if (cc) outHeaders.set("cache-control", cc);
+      for (const h of ["content-type", "cache-control", "retry-after"]) {
+        const v = resp.headers.get(h);
+        if (v) outHeaders.set(h, v);
+      }
+      for (const [k, v] of resp.headers.entries()) {
+        if (k.toLowerCase().startsWith("x-ratelimit-")) {
+          outHeaders.set(k, v);
+        }
+      }
       return new Response(resp.body, { status: resp.status, headers: outHeaders });
     } catch (e) {
       const msg = String(e?.message || e);
