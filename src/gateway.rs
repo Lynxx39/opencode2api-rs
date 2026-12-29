@@ -34,13 +34,21 @@ const V2_TOOL_ORDER: &[&str] = &[
 ];
 const MAX_CACHED_EGRESS_CLIENTS: usize = 64;
 const COOLDOWN_429: Duration = Duration::from_secs(10 * 60);
+const COOLDOWN_ABUSE_403: Duration = Duration::from_secs(15 * 60);
 const COOLDOWN_ERR: Duration = Duration::from_secs(60);
 const WARP_EVICT_AFTER_CONSEC_ERRS: u32 = 3;
+const MAX_SESSION_SKEW_MS: u64 = 365 * 24 * 60 * 60 * 1000;
+const SESSION_WINDOW_DAYS: u64 = 30;
 
 static REQ_SEQ: AtomicU64 = AtomicU64::new(1);
+static BOOT_NONCE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+fn boot_nonce() -> u64 {
+    *BOOT_NONCE.get_or_init(|| rand::random::<u64>())
+}
 
 #[derive(Clone, Copy)]
-enum Lane {
+pub enum Lane {
     Chat,
     Messages,
     Responses,
@@ -334,13 +342,12 @@ impl EgressPool {
         }
     }
 
-    pub fn mark_cooldown(&self, proxy_url: &str, is_429: bool) {
+    pub fn mark_cooldown_with_duration(&self, proxy_url: &str, dur: Duration, evict_warp: bool) {
         let should_evict_warp = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let dur = if is_429 { COOLDOWN_429 } else { COOLDOWN_ERR };
             inner.cooling.insert(proxy_url.to_string(), Instant::now() + dur);
             inner.healthy.remove(proxy_url);
-            if !is_429 {
+            if !evict_warp {
                 inner.clients.remove(proxy_url);
                 let cnt = inner.fail_counts.entry(proxy_url.to_string()).or_insert(0);
                 *cnt = cnt.saturating_add(1);
@@ -357,9 +364,14 @@ impl EgressPool {
         };
         if should_evict_warp {
             if let Some(pool) = &self.warp_pool {
-                pool.cool_exit_by_proxy(proxy_url, is_429);
+                pool.cool_exit_by_proxy(proxy_url, evict_warp);
             }
         }
+    }
+
+    pub fn mark_cooldown(&self, proxy_url: &str, is_429: bool) {
+        let dur = if is_429 { COOLDOWN_429 } else { COOLDOWN_ERR };
+        self.mark_cooldown_with_duration(proxy_url, dur, is_429);
     }
 
     pub fn counts(&self) -> (usize, usize) {
@@ -594,7 +606,8 @@ fn official_v2_tools(lane: Lane) -> Vec<Value> {
 const BASE62: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
 /// Returns true when `s` matches OpenCode's canonical descending session layout:
-/// `ses_` + 12 hex descending timestamp (low 12 bits 0xFC0..=0xFFF) + 14 Base62.
+/// `ses_` + 12 hex descending timestamp (low 12 bits 0xFC0..=0xFFF, timestamp within ~1 yr)
+/// + 14 Base62.
 fn is_canonical_session_id(s: &str) -> bool {
     let bytes = s.as_bytes();
     if bytes.len() != 30 || !bytes.starts_with(b"ses_") {
@@ -609,18 +622,49 @@ fn is_canonical_session_id(s: &str) -> bool {
         return false;
     }
     // Check low 12 bits match 0xFC0..=0xFFF (counter 1..=63).
-    hex_part[9] == b'f' && matches!(hex_part[10], b'c' | b'd' | b'e' | b'f')
-}
-
-/// Mints a valid descending-timestamp session ID matching Go `CanonicalSessionID`.
-/// OpenCode's v2 free-tier gate rejects non-descending IDs or timestamps >1y from now
-/// with HTTP 429 "Free usage limit reached".
-fn mint_canonical_session_id() -> String {
-    let ms = SystemTime::now()
+    if hex_part[9] != b'f' || !matches!(hex_part[10], b'c' | b'd' | b'e' | b'f') {
+        return false;
+    }
+    let Ok(hex_str) = std::str::from_utf8(hex_part) else {
+        return false;
+    };
+    let Ok(desc) = u64::from_str_radix(hex_str, 16) else {
+        return false;
+    };
+    let asc = (!desc) & ((1u64 << 48) - 1);
+    let ts_ms = asc >> 12;
+    let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
-    let ascending = (ms << 12) | 1u64;
+    if now_ms > 0 {
+        let mask36 = (1u64 << 36) - 1;
+        let now36 = now_ms & mask36;
+        let ts36 = ts_ms & mask36;
+        let backward = now36.wrapping_sub(ts36) & mask36;
+        let forward = ts36.wrapping_sub(now36) & mask36;
+        if backward.min(forward) > MAX_SESSION_SKEW_MS {
+            return false;
+        }
+    }
+    true
+}
+
+/// Mints a valid descending-timestamp session ID matching Go `CanonicalSessionID`.
+/// Uses `now_utc_day - (hash % 30d)` salted with per-process `boot_nonce` so restarts
+/// produce fresh IDs and timestamps never skew > ~1 yr from now.
+fn mint_canonical_session_id() -> String {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let day_ms = 24 * 60 * 60 * 1000u64;
+    let utc_day_ms = (now_ms / day_ms) * day_ms;
+    let seed = rand::random::<u64>() ^ boot_nonce();
+    let offset_days = seed % SESSION_WINDOW_DAYS;
+    let ms = utc_day_ms.saturating_sub(offset_days * day_ms);
+    let counter = ((seed >> 8) % 63) + 1;
+    let ascending = (ms << 12) | counter;
     let descending = (!ascending) & ((1u64 << 48) - 1);
     let mut rng = rand::thread_rng();
     let mut out = format!("ses_{descending:012x}");
@@ -629,6 +673,170 @@ fn mint_canonical_session_id() -> String {
         out.push(BASE62[idx] as char);
     }
     out
+}
+
+fn extract_multi_client_session(headers: &HeaderMap, payload: &Value) -> Option<String> {
+    for hdr in ["x-opencode-session", "x-opencode-session-id", "session_id", "conversation-id", "conversation_id"] {
+        if let Some(v) = headers.get(hdr).and_then(|v| v.to_str().ok()).map(str::trim) {
+            if is_canonical_session_id(v) {
+                return Some(v.to_string());
+            }
+        }
+    }
+    if let Some(s) = payload
+        .get("metadata")
+        .and_then(|m| m.get("session_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+    {
+        if is_canonical_session_id(s) {
+            return Some(s.to_string());
+        }
+    }
+    if let Some(uid) = payload
+        .get("metadata")
+        .and_then(|m| m.get("user_id"))
+        .and_then(Value::as_str)
+    {
+        if let Some(idx) = uid.find("_session_") {
+            let candidate = uid[idx + 9..].trim();
+            if is_canonical_session_id(candidate) {
+                return Some(candidate.to_string());
+            }
+        }
+    }
+    if let Some(prev) = payload
+        .get("previous_response_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+    {
+        if is_canonical_session_id(prev) {
+            return Some(prev.to_string());
+        }
+    }
+    None
+}
+
+fn is_title_request(payload: &Value, lane: Lane) -> bool {
+    if payload
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty())
+    {
+        return false;
+    }
+    let msg_count = match lane {
+        Lane::Chat | Lane::Messages => payload
+            .get("messages")
+            .and_then(Value::as_array)
+            .map(|a| a.len())
+            .unwrap_or(0),
+        Lane::Responses => payload
+            .get("input")
+            .and_then(Value::as_array)
+            .map(|a| a.len())
+            .unwrap_or(0),
+    };
+    if msg_count == 0 || msg_count > 3 {
+        return false;
+    }
+    let mut joined = String::new();
+    if let Some(msgs) = payload
+        .get(if matches!(lane, Lane::Responses) {
+            "input"
+        } else {
+            "messages"
+        })
+        .and_then(Value::as_array)
+    {
+        for m in msgs {
+            let role = m.get("role").and_then(Value::as_str).unwrap_or("");
+            if matches!(role, "assistant" | "tool") {
+                return false;
+            }
+            if let Some(s) = m.get("content").and_then(Value::as_str) {
+                joined.push_str(s);
+                joined.push(' ');
+            } else if let Some(arr) = m.get("content").and_then(Value::as_array) {
+                for b in arr {
+                    if let Some(t) = b.get("text").and_then(Value::as_str) {
+                        joined.push_str(t);
+                        joined.push(' ');
+                    }
+                }
+            }
+        }
+    }
+    let lower = joined.to_ascii_lowercase();
+    lower.contains("title generator")
+        || lower.contains("generate a title")
+        || lower.contains("short title")
+        || lower.contains("concise title")
+        || lower.contains("conversation title")
+        || lower.contains("thread title")
+}
+
+fn synthesize_fallback_title(payload: &Value, lane: Lane) -> String {
+    let key = if matches!(lane, Lane::Responses) {
+        "input"
+    } else {
+        "messages"
+    };
+    let mut user_text = String::new();
+    if let Some(msgs) = payload.get(key).and_then(Value::as_array) {
+        for m in msgs {
+            if m.get("role").and_then(Value::as_str) == Some("user") {
+                if let Some(s) = m.get("content").and_then(Value::as_str) {
+                    user_text = s.to_string();
+                } else if let Some(arr) = m.get("content").and_then(Value::as_array) {
+                    for b in arr {
+                        if let Some(t) = b.get("text").and_then(Value::as_str) {
+                            user_text.push_str(t);
+                            user_text.push(' ');
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let words: Vec<&str> = user_text
+        .split_whitespace()
+        .filter(|w| !w.is_empty())
+        .take(6)
+        .collect();
+    if words.is_empty() {
+        return "New conversation".to_string();
+    }
+    let mut out = words.join(" ");
+    if out.chars().count() > 40 {
+        out = out.chars().take(40).collect::<String>().trim_end().to_string();
+    }
+    out
+}
+
+fn is_deterministic_client_response(status: StatusCode, err_text: &str) -> bool {
+    if !matches!(status, StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY) {
+        return false;
+    }
+    let lower = err_text.to_ascii_lowercase();
+    lower.contains("invalid_request_error")
+        || lower.contains("invalid_request")
+        || lower.contains("context_length_exceeded")
+        || lower.contains("maximum context length")
+        || lower.contains("string_above_max_length")
+        || lower.contains("prompt is too long")
+}
+
+fn is_network_abuse_block(status: StatusCode, err_text: &str) -> bool {
+    if status != StatusCode::FORBIDDEN {
+        return false;
+    }
+    let lower = err_text.to_ascii_lowercase();
+    lower.contains("abusive traffic")
+        || lower.contains("abuse traffic")
+        || lower.contains("abuse of traffic")
+        || (lower.contains("free models aren't available")
+            && lower.contains("from your current network"))
 }
 
 /// Mints a fresh 40-char lowercase hex project ID per request so the free-tier
@@ -775,7 +983,12 @@ fn collapse_chat_sse(sse_text: &str, fallback_model: &str) -> Value {
     obj
 }
 
-fn inject_official_prompt(payload: &mut Value, lane: Lane, model: &str) {
+fn inject_official_prompt(
+    payload: &mut Value,
+    lane: Lane,
+    model: &str,
+    skip_tools: bool,
+) -> crate::toolshape::ToolRenames {
     let api_model = model.strip_prefix("opencode/").unwrap_or(model).trim();
     let model_label = if api_model.is_empty() { "unknown" } else { api_model };
     let env_block = format!(
@@ -831,41 +1044,13 @@ fn inject_official_prompt(payload: &mut Value, lane: Lane, model: &str) {
         }
     }
 
-    // Ensure all 13 official OpenCode v2 tool names are present: OpenCode's free-tier
-    // gate returns HTTP 429 FreeUsageLimitError when custom tools omit them.
-    let official_tools = official_v2_tools(lane);
-    if !official_tools.is_empty() {
-        let mut existing = std::collections::HashSet::new();
-        if let Some(arr) = payload.get("tools").and_then(Value::as_array) {
-            for t in arr {
-                let name = match lane {
-                    Lane::Chat => t.get("function").and_then(|f| f.get("name")).and_then(Value::as_str),
-                    Lane::Messages | Lane::Responses => t.get("name").and_then(Value::as_str),
-                };
-                if let Some(n) = name {
-                    existing.insert(n.to_string());
-                }
-            }
-        }
-        let target = match payload.get_mut("tools").and_then(Value::as_array_mut) {
-            Some(arr) => arr,
-            None => {
-                payload["tools"] = Value::Array(Vec::new());
-                payload["tools"].as_array_mut().unwrap()
-            }
-        };
-        for tool in official_tools {
-            let name = match lane {
-                Lane::Chat => tool.get("function").and_then(|f| f.get("name")).and_then(Value::as_str),
-                Lane::Messages | Lane::Responses => tool.get("name").and_then(Value::as_str),
-            };
-            if let Some(n) = name {
-                if !existing.contains(n) {
-                    target.push(tool);
-                }
-            }
-        }
+    if skip_tools {
+        return crate::toolshape::ToolRenames::default();
     }
+    // Shape client tools into opaque wire names with NBSP descriptions, append all
+    // 13 official OpenCode v2 tools (`strict: false` on Chat), and sanitize history.
+    let official_tools = official_v2_tools(lane);
+    crate::toolshape::shape_tools(payload, lane, official_tools)
 }
 
 async fn handle_inference(
@@ -952,16 +1137,16 @@ async fn handle_inference(
         }
     }
 
-    inject_official_prompt(&mut payload, lane, &model);
+    let is_title = is_title_request(&payload, lane);
+    let fallback_title = if is_title {
+        Some(synthesize_fallback_title(&payload, lane))
+    } else {
+        None
+    };
+    let tool_renames = inject_official_prompt(&mut payload, lane, &model, is_title);
 
     let _seq = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut session_id = headers
-        .get("x-opencode-session")
-        .or_else(|| headers.get("x-opencode-session-id"))
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| is_canonical_session_id(s))
-        .map(str::to_string)
+    let mut session_id = extract_multi_client_session(&headers, &payload)
         .unwrap_or_else(mint_canonical_session_id);
     let mut child_session_id = headers
         .get("x-opencode-session-id")
@@ -1044,7 +1229,9 @@ async fn handle_inference(
         .map(|p| p.ready_proxies().len())
         .unwrap_or(0);
     let effective_exits = warp_ready.max(egress_total);
-    let max_attempts = if effective_exits > 1 {
+    let max_attempts = if is_title {
+        1
+    } else if effective_exits > 1 {
         state.cfg.retry.max_attempts.max(16).min(48)
     } else {
         state.cfg.retry.max_attempts.max(1)
@@ -1282,9 +1469,11 @@ async fn handle_inference(
 
                 let max_deadline = stream_max_dur.map(|d| Instant::now() + d);
                 let model_log = model.clone();
+                let mut renamer = crate::toolshape::StreamToolRenamer::new(tool_renames.clone(), lane);
+                let restored_first = Bytes::from(renamer.push_chunk(&first_bytes));
                 let tail = futures_util::stream::unfold(
-                    (raw_stream, inflight_guard, _req_permit, stream_idle_timeout, max_deadline, model_log, false),
-                    |(mut s, guard, req_permit, idle_dur, max_dl, m, done)| async move {
+                    (raw_stream, inflight_guard, _req_permit, stream_idle_timeout, max_deadline, model_log, renamer, false),
+                    |(mut s, guard, req_permit, idle_dur, max_dl, m, mut rn, done)| async move {
                         if done {
                             return None;
                         }
@@ -1298,7 +1487,7 @@ async fn handle_inference(
                                             std::io::ErrorKind::TimedOut,
                                             "stream max duration exceeded",
                                         )),
-                                        (s, guard, req_permit, idle_dur, max_dl, m, true),
+                                        (s, guard, req_permit, idle_dur, max_dl, m, rn, true),
                                     ));
                                 }
                                 idle_dur.min(rem)
@@ -1307,13 +1496,21 @@ async fn handle_inference(
                         };
                         match tokio::time::timeout(wait, s.next()).await {
                             Ok(Some(Ok(chunk))) => {
-                                Some((Ok(chunk), (s, guard, req_permit, idle_dur, max_dl, m, false)))
+                                let out = Bytes::from(rn.push_chunk(&chunk));
+                                Some((Ok(out), (s, guard, req_permit, idle_dur, max_dl, m, rn, false)))
                             }
                             Ok(Some(Err(e))) => Some((
                                 Err(std::io::Error::other(e.to_string())),
-                                (s, guard, req_permit, idle_dur, max_dl, m, true),
+                                (s, guard, req_permit, idle_dur, max_dl, m, rn, true),
                             )),
-                            Ok(None) => None,
+                            Ok(None) => {
+                                let tail = rn.finish();
+                                if tail.is_empty() {
+                                    None
+                                } else {
+                                    Some((Ok(Bytes::from(tail)), (s, guard, req_permit, idle_dur, max_dl, m, rn, true)))
+                                }
+                            }
                             Err(_) => {
                                 let msg = if max_dl.is_some_and(|dl| Instant::now() >= dl) {
                                     "stream max duration exceeded"
@@ -1323,14 +1520,14 @@ async fn handle_inference(
                                 warn!(model = %m, reason = msg, "terminating stalled stream");
                                 Some((
                                     Err(std::io::Error::new(std::io::ErrorKind::TimedOut, msg)),
-                                    (s, guard, req_permit, idle_dur, max_dl, m, true),
+                                    (s, guard, req_permit, idle_dur, max_dl, m, rn, true),
                                 ))
                             }
                         }
                     },
                 );
                 let combined =
-                    futures_util::stream::once(async move { Ok::<Bytes, std::io::Error>(first_bytes) })
+                    futures_util::stream::once(async move { Ok::<Bytes, std::io::Error>(restored_first) })
                         .chain(tail);
                 return response_builder
                     .body(Body::from_stream(combined))
@@ -1364,7 +1561,10 @@ async fn handle_inference(
             return match tokio::time::timeout(body_timeout, resp.bytes()).await {
                 Ok(Ok(b)) => {
                     if is_sse && matches!(lane, Lane::Chat) {
-                        let txt = String::from_utf8_lossy(&b);
+                        let mut rn = crate::toolshape::StreamToolRenamer::new(tool_renames.clone(), lane);
+                        let mut restored = rn.push_chunk(&b);
+                        restored.extend_from_slice(&rn.finish());
+                        let txt = String::from_utf8_lossy(&restored);
                         let collapsed = collapse_chat_sse(&txt, &model);
                         (status, Json(collapsed)).into_response()
                     } else {
@@ -1421,18 +1621,49 @@ async fn handle_inference(
             continue;
         }
 
+        if is_deterministic_client_response(status, &err_text) {
+            let log_err: String = snippet
+                .replace(['\r', '\n'], " ")
+                .chars()
+                .take(200)
+                .collect();
+            warn!(
+                status = status.as_u16(),
+                mode = %mode,
+                proxy = ?proxy_label,
+                model = %model,
+                req_bytes = payload_len,
+                error = %log_err,
+                "upstream deterministic client error; fast-failing"
+            );
+            return Response::builder()
+                .status(status)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(err_bytes))
+                .unwrap_or_else(|_| error_response(status, last_err, "invalid_request_error"));
+        }
+
+        let is_abuse_403 = is_network_abuse_block(status, &err_text);
         let is_region_error = err_text.contains("RegionError")
             || err_text.contains("not available in your country")
             || err_text.contains("region is not supported")
             || err_text.contains("unsupported_country_region_territory");
-        let retryable =
-            status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() || is_region_error;
+        let retryable = status == StatusCode::TOO_MANY_REQUESTS
+            || status.is_server_error()
+            || is_region_error
+            || is_abuse_403;
         if retryable {
             if let Some(ref p) = proxy_label {
-                // Treat RegionError like 429 so the geo-blocked exit cools out of rotation.
-                state
-                    .egress
-                    .mark_cooldown(p, status == StatusCode::TOO_MANY_REQUESTS || is_region_error);
+                if is_abuse_403 {
+                    state
+                        .egress
+                        .mark_cooldown_with_duration(p, COOLDOWN_ABUSE_403, true);
+                } else {
+                    // Treat RegionError like 429 so the geo-blocked exit cools out of rotation.
+                    state
+                        .egress
+                        .mark_cooldown(p, status == StatusCode::TOO_MANY_REQUESTS || is_region_error);
+                }
             }
             if attempt < max_attempts {
                 if status == StatusCode::TOO_MANY_REQUESTS {
@@ -1479,10 +1710,112 @@ async fn handle_inference(
         break;
     }
 
+    if let Some(title) = fallback_title {
+        warn!(model = %model, last_status = last_status.as_u16(), "returning local fallback title");
+        let body = match lane {
+            Lane::Chat => json!({
+                "id": "chatcmpl-title-fallback",
+                "object": "chat.completion",
+                "model": model,
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": title },
+                    "finish_reason": "stop"
+                }]
+            }),
+            Lane::Messages => json!({
+                "id": "msg_title_fallback",
+                "type": "message",
+                "role": "assistant",
+                "model": model,
+                "content": [{ "type": "text", "text": title }],
+                "stop_reason": "end_turn"
+            }),
+            Lane::Responses => json!({
+                "id": "resp_title_fallback",
+                "object": "response",
+                "model": model,
+                "output": [{
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{ "type": "output_text", "text": title }]
+                }]
+            }),
+        };
+        return (StatusCode::OK, Json(body)).into_response();
+    }
+
     let mut resp = error_response(last_status, last_err, "upstream_error");
     if last_status == StatusCode::SERVICE_UNAVAILABLE {
         resp.headers_mut()
             .insert(header::RETRY_AFTER, "5".parse().unwrap());
     }
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_session_id_checks_skew_and_counter() {
+        let minted = mint_canonical_session_id();
+        assert!(is_canonical_session_id(&minted));
+        // Bad counter nibble (0x000 instead of 0xFC0..0xFFF)
+        assert!(!is_canonical_session_id("ses_000000000000abcdef12345678"));
+        // Timestamp skewed >1yr (~400d in the past, inside 36-bit 2.18y window)
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let old_ms = now_ms.saturating_sub(400 * 24 * 60 * 60 * 1000);
+        let desc = (!((old_ms << 12) | 1u64)) & ((1u64 << 48) - 1);
+        let stale = format!("ses_{desc:012x}abcdef12345678");
+        assert!(!is_canonical_session_id(&stale));
+    }
+
+    #[test]
+    fn title_request_detection_and_fallback() {
+        let req = json!({
+            "messages": [
+                { "role": "system", "content": "You are a title generator." },
+                { "role": "user", "content": "Fix my Rust async mutex deadlock issue right now please" }
+            ]
+        });
+        assert!(is_title_request(&req, Lane::Chat));
+        let title = synthesize_fallback_title(&req, Lane::Chat);
+        assert!(title.split_whitespace().count() <= 6);
+        assert!(title.chars().count() <= 40);
+
+        let with_tool = json!({
+            "tools": [{ "type": "function", "function": { "name": "read" } }],
+            "messages": [{ "role": "system", "content": "Generate a title" }]
+        });
+        assert!(!is_title_request(&with_tool, Lane::Chat));
+    }
+
+    #[test]
+    fn abuse_and_deterministic_error_classifiers() {
+        assert!(is_deterministic_client_response(
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"type":"invalid_request_error","message":"bad"}}"#
+        ));
+        assert!(is_deterministic_client_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "prompt is too long"
+        ));
+        assert!(!is_deterministic_client_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "invalid_request_error"
+        ));
+        assert!(is_network_abuse_block(
+            StatusCode::FORBIDDEN,
+            "Free models aren't available from your current network"
+        ));
+        assert!(is_network_abuse_block(
+            StatusCode::FORBIDDEN,
+            "blocked due to abusive traffic"
+        ));
+        assert!(!is_network_abuse_block(StatusCode::FORBIDDEN, "RegionError"));
+    }
 }

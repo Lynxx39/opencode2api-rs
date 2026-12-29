@@ -425,7 +425,8 @@ fn is_safe_proxy_addr(addr: &str) -> bool {
     {
         return false;
     }
-    addr.parse::<std::net::SocketAddr>().is_ok()
+    addr.parse::<std::net::SocketAddr>()
+        .is_ok_and(|sa| sa.port() > 0)
         || addr.rsplit_once(':').is_some_and(|(host, port)| {
             !host.is_empty() && port.parse::<u16>().is_ok_and(|p| p > 0)
         })

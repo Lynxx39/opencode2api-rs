@@ -809,8 +809,8 @@ impl WarpPool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn pool_respects_preload_cap_and_cooldown() {
+    #[tokio::test]
+    async fn pool_respects_preload_cap_and_cooldown() {
         let pool = WarpPool::new(512, 64, 8, Stack::Ipv6, "", "").unwrap();
         let snap = pool.snapshot();
         assert_eq!(snap.size, 512);

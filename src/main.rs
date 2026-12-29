@@ -1,6 +1,7 @@
 mod config;
 mod gateway;
 mod models;
+mod toolshape;
 mod warp;
 
 use config::Config;
