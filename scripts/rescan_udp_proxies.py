@@ -9,7 +9,10 @@ opencode2api-rs hot-reloads udp_proxies.txt by mtime with zero restarts.
 """
 import argparse
 import concurrent.futures
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 import os
 import random
 import socket
@@ -19,8 +22,8 @@ import time
 
 PROXY_FILE = os.environ.get("PROXY_FILE", "/etc/opencode2api/vless_proxies.txt")
 UDP_FILE = os.environ.get("UDP_FILE", "/etc/opencode2api/udp_proxies.txt")
-LOCK_FILE = os.environ.get("UDP_LOCK_FILE", "/var/lock/oc-udp-rescan.lock")
-REFRESH_LOCK_FILE = os.environ.get("REFRESH_LOCK_FILE", "/var/lock/oc-vless-refresh.lock")
+LOCK_FILE = os.environ.get("UDP_LOCK_FILE", os.path.join(os.path.dirname(os.path.abspath(__file__)), "state", "oc-udp-rescan.lock") if os.name == "nt" else "/var/lock/oc-udp-rescan.lock")
+REFRESH_LOCK_FILE = os.environ.get("REFRESH_LOCK_FILE", os.path.join(os.path.dirname(os.path.abspath(__file__)), "state", "oc-vless-refresh.lock") if os.name == "nt" else "/var/lock/oc-vless-refresh.lock")
 
 
 def recv_exact(sock, n):
@@ -163,14 +166,15 @@ def main():
 
     os.makedirs(os.path.dirname(LOCK_FILE), exist_ok=True)
     with open(LOCK_FILE, "w") as lock_fd:
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            print("Another rescan_udp_proxies.py run is active; skipping.")
-            return 0
+        if fcntl is not None:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print("Another rescan_udp_proxies.py run is active; skipping.")
+                return 0
 
         # Skip if a full refresh_vless_pool.py run is already rebuilding the pool.
-        if os.path.exists(REFRESH_LOCK_FILE):
+        if fcntl is not None and os.path.exists(REFRESH_LOCK_FILE):
             with open(REFRESH_LOCK_FILE, "r+") as rf_fd:
                 try:
                     fcntl.flock(rf_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)

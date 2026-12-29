@@ -17,7 +17,10 @@ All paths are configurable via environment variables:
 """
 import argparse
 import concurrent.futures
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 import ipaddress
 import json
 import os
@@ -39,8 +42,59 @@ VERIFIED_P = os.path.join(BASE, "state", "vless_pool_verified.json")
 POOL_CFG = os.path.join(BASE, "state", "vless_pool.json")
 PROXY_FILE = os.environ.get("PROXY_FILE", "/etc/opencode2api/vless_proxies.txt")
 UDP_FILE = os.environ.get("UDP_FILE", "/etc/opencode2api/udp_proxies.txt")
-LOCK_FILE = os.environ.get("REFRESH_LOCK_FILE", "/var/lock/oc-vless-refresh.lock")
-UDP_LOCK_FILE = os.environ.get("UDP_LOCK_FILE", "/var/lock/oc-udp-rescan.lock")
+def _try_lock(fd, nonblock=True):
+    if fcntl is None:
+        return True
+    flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblock else 0)
+    try:
+        fcntl.flock(fd, flags)
+        return True
+    except BlockingIOError:
+        return False
+
+
+def _stop_pid_file(pid_path):
+    if not os.path.exists(pid_path):
+        return
+    try:
+        pid = int(open(pid_path, "r", encoding="utf-8").read().strip())
+    except Exception:
+        return
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/PID", str(pid), "/F", "/T"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        try:
+            os.kill(pid, 15)
+        except OSError:
+            pass
+    try:
+        os.unlink(pid_path)
+    except OSError:
+        pass
+
+
+def _start_or_restart_pool():
+    use_systemd = os.name != "nt" and shutil.which("systemctl") is not None and os.path.isdir("/run/systemd/system")
+    if use_systemd:
+        subprocess.run(["systemctl", "restart", VLESS_POOL_SERVICE], check=True)
+        return True
+    pid_path = os.path.join(BASE, "state", "sing-box.pid")
+    _stop_pid_file(pid_path)
+    log_path = os.path.join(BASE, "state", "sing-box.log")
+    log_f = open(log_path, "ab")
+    kwargs = {"stdout": log_f, "stderr": log_f, "stdin": subprocess.DEVNULL}
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        kwargs["start_new_session"] = True
+    proc = subprocess.Popen([BIN, "run", "-c", POOL_CFG], **kwargs)
+    with open(pid_path, "w", encoding="utf-8") as f:
+        f.write(str(proc.pid))
+    return False
+
+
+LOCK_FILE = os.environ.get("REFRESH_LOCK_FILE", os.path.join(BASE, "state", "oc-vless-refresh.lock") if os.name == "nt" else "/var/lock/oc-vless-refresh.lock")
+UDP_LOCK_FILE = os.environ.get("UDP_LOCK_FILE", os.path.join(BASE, "state", "oc-udp-rescan.lock") if os.name == "nt" else "/var/lock/oc-udp-rescan.lock")
 VLESS_POOL_SERVICE = os.environ.get("VLESS_POOL_SERVICE", "oc-vless-pool.service")
 LAN_BIND_IP = os.environ.get("LAN_BIND_IP", "").strip()
 PORT_START = int(os.environ.get("POOL_PORT_START", "10811"))
@@ -284,9 +338,7 @@ def main():
     os.makedirs(os.path.dirname(PROXY_FILE), exist_ok=True)
     os.makedirs(os.path.dirname(UDP_FILE), exist_ok=True)
     with open(LOCK_FILE, "w") as lock_fd:
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+        if not _try_lock(lock_fd, nonblock=True):
             print("Another refresh_vless_pool.py run is active; skipping.")
             return 0
 
@@ -475,14 +527,14 @@ def main():
 
         # Serialize UDP_FILE replacement against rescan_udp_proxies.py.
         with open(UDP_LOCK_FILE, "w") as udp_lock_fd:
-            fcntl.flock(udp_lock_fd, fcntl.LOCK_EX)
-            subprocess.run(["systemctl", "restart", VLESS_POOL_SERVICE], check=True)
+            _try_lock(udp_lock_fd, nonblock=False)
+            used_systemd = _start_or_restart_pool()
             ready_dl = time.monotonic() + 20
             last_port = PORT_START + len(chosen) - 1
             while time.monotonic() < ready_dl:
                 try:
                     with socket.create_connection(("127.0.0.1", last_port), timeout=0.3):
-                        if subprocess.run(["systemctl", "is-active", "--quiet", VLESS_POOL_SERVICE]).returncode == 0:
+                        if not used_systemd or subprocess.run(["systemctl", "is-active", "--quiet", VLESS_POOL_SERVICE]).returncode == 0:
                             break
                 except OSError:
                     time.sleep(0.25)

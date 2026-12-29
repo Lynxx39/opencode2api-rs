@@ -4,6 +4,7 @@
 # and starts bun_tls_relay.js + opencode2api-rs.exe in the background.
 param(
   [switch]$NoStart,
+  [switch]$NoFarm,
   [switch]$NoOpenCodeConfig,
   [switch]$ForceBuild
 )
@@ -23,7 +24,21 @@ $env:PATH = "$BinDir;$env:PATH"
 function Write-Step($msg) { Write-Host "`n=== $msg ===" -ForegroundColor Cyan }
 
 try {
-  Write-Step "[1/4] Checking & installing missing dependencies"
+  Write-Step "[1/5] Checking & installing missing dependencies"
+
+  # 1a. Python 3 (required for proxy farming)
+  $pyCmd = Get-Command python -ErrorAction SilentlyContinue
+  if (-not $pyCmd) { $pyCmd = Get-Command python3 -ErrorAction SilentlyContinue }
+  if ($pyCmd) {
+    Write-Host "  [OK] python present ($($pyCmd.Source))"
+  } elseif (Get-Command winget -ErrorAction SilentlyContinue) {
+    Write-Host "  [INSTALL] Python 3 (Python.Python.3.12 via winget)"
+    winget install -e --id Python.Python.3.12 --accept-package-agreements --accept-source-agreements
+    $env:PATH = "$env:LOCALAPPDATA\Programs\Python\Python312;$env:LOCALAPPDATA\Programs\Python\Python312\Scripts;$env:PATH"
+    $pyCmd = Get-Command python -ErrorAction SilentlyContinue
+  } else {
+    Write-Host "  [WARN] python not found and winget unavailable; install Python 3 for auto proxy farming."
+  }
 
   # 1a. Bun (required for bun_tls_relay.js TLS JA4 fingerprint)
   $bunCmd = Get-Command bun -ErrorAction SilentlyContinue
@@ -82,7 +97,10 @@ try {
     Write-Host "  [OK] Built & installed -> $gwExe"
   }
 
-  Write-Step "[2/4] Preparing config & proxy files"
+  Write-Step "[2/5] Preparing config & proxy scripts"
+  Copy-Item -Force (Join-Path $RepoDir "scripts\harvest_v2ray.py") (Join-Path $VpnDir "harvest_v2ray.py")
+  Copy-Item -Force (Join-Path $RepoDir "scripts\refresh_vless_pool.py") (Join-Path $VpnDir "refresh_vless_pool.py")
+  Copy-Item -Force (Join-Path $RepoDir "scripts\rescan_udp_proxies.py") (Join-Path $VpnDir "rescan_udp_proxies.py")
   $relayDst = Join-Path $AppDir "bun_tls_relay.js"
   Copy-Item -Force (Join-Path $RepoDir "bun_tls_relay.js") $relayDst
   $vlessFile = Join-Path $AppDir "vless_proxies.txt"
@@ -113,7 +131,19 @@ try {
     }
   } catch {}
 
-  Write-Step "[3/4] Configuring OpenCode provider"
+  Write-Step "[3/5] Farming VLESS/UDP SOCKS5 proxies"
+  if ((-not $NoFarm) -and $pyCmd -and ((Get-Command sing-box -ErrorAction SilentlyContinue) -or (Test-Path $sbLocal))) {
+    $env:OPENCODE2API_VPN_DIR = $VpnDir
+    $env:SING_BOX_BIN = if (Test-Path $sbLocal) { $sbLocal } else { (Get-Command sing-box).Source }
+    $env:PROXY_FILE = $vlessFile
+    $env:UDP_FILE = $udpFile
+    & $pyCmd.Source (Join-Path $VpnDir "harvest_v2ray.py") fetch
+    & $pyCmd.Source (Join-Path $VpnDir "refresh_vless_pool.py") --no-fetch
+  } else {
+    Write-Host "  [SKIP] Proxy farming skipped (-NoFarm set, or python/sing-box unavailable)"
+  }
+
+  Write-Step "[4/5] Configuring OpenCode provider"
   if (-not $NoOpenCodeConfig) {
     $ocDir = Join-Path $env:USERPROFILE ".config\opencode"
     New-Item -ItemType Directory -Force -Path $ocDir | Out-Null
@@ -152,7 +182,7 @@ try {
     Write-Host "  [SKIP] -NoOpenCodeConfig set"
   }
 
-  Write-Step "[4/4] Starting bun_tls_relay.js & opencode2api-rs.exe"
+  Write-Step "[5/5] Starting bun_tls_relay.js & opencode2api-rs.exe"
   if (-not $NoStart) {
     $bunExePath = (Get-Command bun).Source
     Start-Process -FilePath $bunExePath -ArgumentList "`"$relayDst`"" -WindowStyle Hidden `
@@ -173,8 +203,7 @@ try {
     Write-Host "  [SKIP] -NoStart set"
   }
 
-  Write-Host "`nNOTE: Automatic VLESS/UDP proxy farming (harvest_v2ray.py + refresh_vless_pool.py) requires Linux/WSL2." -ForegroundColor Yellow
-  Write-Host "On native Windows, populate $vlessFile and $udpFile with SOCKS5 proxies (or run scripts/setup.sh in WSL2 Ubuntu)." -ForegroundColor Yellow
+  Write-Host "`nDone! Logs are in $LogDir (sing-box pool log in $VpnDir\state\sing-box.log)." -ForegroundColor Green
 } finally {
   Remove-Item -Recurse -Force $TmpDir -ErrorAction SilentlyContinue
 }

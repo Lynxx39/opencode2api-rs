@@ -43,7 +43,7 @@ Optional flags: `RUN_FARM=0`, `AUTO_INSTALL=0`, `AUTO_START=0`, `AUTO_OPENCODE_C
 ```powershell
 git clone https://github.com/Lynxx39/opencode2api-rs.git; cd opencode2api-rs; powershell -ExecutionPolicy Bypass -File scripts\setup.ps1
 ```
-*(Installs `bun`/`sing-box`, builds `opencode2api-rs.exe`, creates config, configures OpenCode, and starts both processes. For automatic VLESS/UDP proxy farming, use WSL2 Ubuntu with `bash scripts/setup.sh`.)*
+*(Full parity with Linux: installs `python`/`bun`/`sing-box`, builds `opencode2api-rs.exe`, creates config, farms & launches the `sing-box` SOCKS5/UDP proxy pool, configures OpenCode, and starts `bun_tls_relay.js` + `opencode2api-rs.exe`. Optional flags: `-NoFarm`, `-NoStart`, `-NoOpenCodeConfig`, `-ForceBuild`.)*
 
 ## Key Config & Scripts
 
