@@ -25,27 +25,19 @@ Low-memory Rust rewrite of `opencode2api`: a headless OpenAI- and Anthropic-comp
 
 ## Quick Start (No 9Router Needed)
 
-1. **Clone the repo**
-   ```bash
-   git clone https://github.com/Lynxx39/opencode2api-rs.git
-   cd opencode2api-rs
-   ```
+```bash
+git clone https://github.com/Lynxx39/opencode2api-rs.git
+cd opencode2api-rs
+bash scripts/setup.sh
+```
 
-2. **Run one-command setup**
-   ```bash
-   bash scripts/setup.sh
-   ```
-   Auto-checks & installs missing deps (`python3`, `curl`, `tar`, `unzip`, `bun`, `sing-box`, and SHA256-verified `opencode2api-rs` `aarch64-musl` or source build), skips existing ones, creates `/etc/opencode2api/config.rs.json`, and runs the initial proxy harvest (`RUN_FARM=1` default). Flags: `RUN_FARM=0`, `AUTO_INSTALL=0`, `FORCE_BUILD=1`.
+That single script:
+1. Checks & auto-installs missing deps (`python3`, `curl`, `tar`, `unzip`, `bun`, `sing-box`, and SHA256-verified `opencode2api-rs` `aarch64-musl` or source build), skipping anything already present.
+2. Creates `/etc/opencode2api/config.rs.json` and runs the initial SOCKS5/UDP proxy harvest.
+3. Starts `bun_tls_relay.js` and `opencode2api-rs` automatically (`systemd` if available, else `nohup`). WARP registration and rotation start right away.
+4. Adds the `opencode2api-rs` dynamic provider to `~/.config/opencode/opencode.jsonc` (if missing or plain JSON; prints the snippet if JSONC comments are present).
 
-3. **Start the gateway (2 processes)**
-   ```bash
-   bun bun_tls_relay.js
-   opencode2api-rs --config /etc/opencode2api/config.rs.json
-   ```
-   WARP registration and rotation start automatically once running.
-
-4. **Connect OpenCode**
-   Paste the `opencode.jsonc` provider block printed at the end of `setup.sh` (`"baseURL": "http://127.0.0.1:20129/v1"`, `"dynamic": true`).
+Optional flags: `RUN_FARM=0`, `AUTO_INSTALL=0`, `AUTO_START=0`, `AUTO_OPENCODE_CFG=0`, `FORCE_BUILD=1`. *(On Windows PC without native Linux, run inside WSL2 Ubuntu.)*
 
 ## Key Config & Scripts
 

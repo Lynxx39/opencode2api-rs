@@ -11,6 +11,8 @@ VPN_DIR="${OPENCODE2API_VPN_DIR:-/opt/opencode2api-vpn}"
 CFG_DIR="${OPENCODE2API_CFG_DIR:-/etc/opencode2api}"
 BIN_DIR="${OPENCODE2API_BIN_DIR:-/usr/local/bin}"
 AUTO_INSTALL="${AUTO_INSTALL:-1}"
+AUTO_START="${AUTO_START:-1}"
+AUTO_OPENCODE_CFG="${AUTO_OPENCODE_CFG:-1}"
 FORCE_BUILD="${FORCE_BUILD:-0}"
 RUN_FARM="${RUN_FARM:-1}"
 
@@ -196,30 +198,141 @@ else
   echo "  [SKIP] RUN_FARM=0 set; skipping initial proxy harvest."
 fi
 
-echo "=== [4/4] Done — next steps ==="
-ACTIVE_KEY="$(python3 -c 'import json; c=json.load(open("'"$CFG_DIR"'/config.rs.json")); print((c.get("server_keys") or ["<YOUR_SERVER_KEY>"])[0])' 2>/dev/null || echo '<YOUR_SERVER_KEY>')"
+echo "=== [4/4] Starting services & configuring OpenCode ==="
+ACTIVE_KEY="$($SUDO python3 -c 'import json; c=json.load(open("'"$CFG_DIR"'/config.rs.json")); print((c.get("server_keys") or [""])[0])' 2>/dev/null || echo '')"
+RELAY_DST="/usr/local/lib/bun_tls_relay.js"
+if [ -n "$SUDO" ] || [ -w /usr/local/lib ]; then
+  $SUDO mkdir -p /usr/local/lib
+  $SUDO install -m 0644 "$REPO_DIR/bun_tls_relay.js" "$RELAY_DST"
+else
+  RELAY_DST="$VPN_DIR/bun_tls_relay.js"
+  cp -f "$REPO_DIR/bun_tls_relay.js" "$RELAY_DST"
+fi
+
+BUN_BIN="$(command -v bun || echo "$BIN_DIR/bun")"
+GW_BIN="$(command -v opencode2api-rs || echo "$BIN_DIR/opencode2api-rs")"
+
+if [ "$AUTO_START" = "1" ] && [ -x "$BUN_BIN" ] && [ -x "$GW_BIN" ]; then
+  if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    echo "  [START] Installing & enabling systemd units (bun-tls-relay + opencode2api-rs)"
+    $SUDO tee /etc/systemd/system/bun-tls-relay.service >/dev/null <<EOF
+[Unit]
+Description=Loopback Bun TLS JA4 Relay for opencode2api-rs
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=$BUN_BIN $RELAY_DST
+Restart=always
+RestartSec=3
+LimitNOFILE=8192
+MemoryHigh=192M
+MemoryMax=320M
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    $SUDO tee /etc/systemd/system/opencode2api-rs.service >/dev/null <<EOF
+[Unit]
+Description=opencode2api-rs OpenAI/Anthropic Gateway
+After=network-online.target bun-tls-relay.service
+Wants=network-online.target bun-tls-relay.service
+
+[Service]
+Type=simple
+ExecStart=$GW_BIN --config $CFG_DIR/config.rs.json
+Restart=always
+RestartSec=3
+LimitNOFILE=65535
+MemoryHigh=300M
+MemoryMax=450M
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    $SUDO systemctl daemon-reload
+    $SUDO systemctl enable --now bun-tls-relay.service
+    $SUDO systemctl enable --now opencode2api-rs.service
+    $SUDO systemctl restart opencode2api-rs.service
+    echo "  [OK] Services started via systemd"
+  else
+    echo "  [START] No systemd detected; launching in background via nohup"
+    pkill -f "bun_tls_relay.js" 2>/dev/null || true
+    pkill -f "opencode2api-rs --config" 2>/dev/null || true
+    nohup "$BUN_BIN" "$RELAY_DST" >"$VPN_DIR/state/bun_tls_relay.log" 2>&1 &
+    sleep 1
+    nohup "$GW_BIN" --config "$CFG_DIR/config.rs.json" >"$VPN_DIR/state/opencode2api-rs.log" 2>&1 &
+    echo "  [OK] Background processes started (logs in $VPN_DIR/state/)"
+  fi
+else
+  echo "  [SKIP] AUTO_START=$AUTO_START (or missing bun/opencode2api-rs binary)"
+fi
+
+if [ "$AUTO_OPENCODE_CFG" = "1" ]; then
+  OC_DIR="$HOME/.config/opencode"
+  OC_FILE=""
+  if [ -f "$OC_DIR/opencode.jsonc" ]; then
+    OC_FILE="$OC_DIR/opencode.jsonc"
+  elif [ -f "$OC_DIR/opencode.json" ]; then
+    OC_FILE="$OC_DIR/opencode.json"
+  fi
+  mkdir -p "$OC_DIR"
+  if [ -z "$OC_FILE" ]; then
+    OC_FILE="$OC_DIR/opencode.jsonc"
+    python3 - "$OC_FILE" "$ACTIVE_KEY" <<'PY'
+import json, os, sys
+path, key = sys.argv[1], sys.argv[2]
+opts = {"baseURL": "http://127.0.0.1:20129/v1"}
+if key:
+    opts["apiKey"] = key
+cfg = {"provider": {"opencode2api-rs": {"name": "opencode2api-rs", "dynamic": True, "options": opts}}}
+with open(path, "w", encoding="utf-8", newline="\n") as f:
+    json.dump(cfg, f, indent=2)
+    f.write("\n")
+os.chmod(path, 0o600)
+print(f"  [OK] Created {path} with provider 'opencode2api-rs'")
+PY
+  else
+    python3 - "$OC_FILE" "$ACTIVE_KEY" <<'PY'
+import json, sys
+path, key = sys.argv[1], sys.argv[2]
+raw = open(path, "r", encoding="utf-8").read()
+try:
+    cfg = json.loads(raw)
+except Exception:
+    print(f"  [MANUAL] {path} contains JSONC comments; leaving it untouched. Add this provider manually:")
+    opts = {"baseURL": "http://127.0.0.1:20129/v1"}
+    if key:
+        opts["apiKey"] = key
+    print(json.dumps({"provider": {"opencode2api-rs": {"name": "opencode2api-rs", "dynamic": True, "options": opts}}}, indent=2))
+    sys.exit(0)
+if not isinstance(cfg, dict):
+    print(f"  [SKIP] {path} is not a JSON object.")
+    sys.exit(0)
+prov = cfg.setdefault("provider", {})
+if "opencode2api-rs" in prov:
+    print(f"  [OK] Provider 'opencode2api-rs' already present in {path}")
+    sys.exit(0)
+opts = {"baseURL": "http://127.0.0.1:20129/v1"}
+if key:
+    opts["apiKey"] = key
+prov["opencode2api-rs"] = {"name": "opencode2api-rs", "dynamic": True, "options": opts}
+with open(path, "w", encoding="utf-8", newline="\n") as f:
+    json.dump(cfg, f, indent=2)
+    f.write("\n")
+print(f"  [OK] Added provider 'opencode2api-rs' to {path}")
+PY
+  fi
+fi
+
+sleep 2
+echo "=== Done! ==="
+curl -sS --max-time 3 http://127.0.0.1:20129/healthz && echo "" || echo "Health check: gateway still starting (retry: curl http://127.0.0.1:20129/healthz)"
 cat <<EOF
-1. Start the loopback Bun TLS relay:
-     bun $REPO_DIR/bun_tls_relay.js
-2. Start opencode2api-rs:
-     opencode2api-rs --config $CFG_DIR/config.rs.json
-3. Add this provider to OpenCode (~/.config/opencode/opencode.jsonc) — no 9Router needed:
-     {
-       "provider": {
-         "opencode2api-rs": {
-           "name": "opencode2api-rs",
-           "dynamic": true,
-           "options": {
-             "baseURL": "http://127.0.0.1:20129/v1",
-             "apiKey": "$ACTIVE_KEY"
-           }
-         }
-       }
-     }
-4. Recommended Linux sysctl (prevent ephemeral port collisions with sing-box 10811-20250):
-     echo -e "net.ipv4.ip_local_port_range = 21000 65535\nnet.ipv4.ip_local_reserved_ports = 10811-20250" | sudo tee /etc/sysctl.d/99-opencode2api-ports.conf
-     sudo sysctl --system
-5. Optional auto-refresh timers:
-     - Every 2h (zero-restart UDP rescan): python3 $VPN_DIR/rescan_udp_proxies.py --input $CFG_DIR/vless_proxies.txt --output $CFG_DIR/udp_proxies.txt
-     - Every 6h (full proxy refresh):      OPENCODE2API_VPN_DIR=$VPN_DIR python3 $VPN_DIR/refresh_vless_pool.py
+Optional Linux sysctl (prevent ephemeral port collisions with sing-box 10811-20250):
+  echo -e "net.ipv4.ip_local_port_range = 21000 65535\nnet.ipv4.ip_local_reserved_ports = 10811-20250" | sudo tee /etc/sysctl.d/99-opencode2api-ports.conf && sudo sysctl --system
+Optional auto-refresh timers:
+  - Every 2h (zero-restart UDP rescan): python3 $VPN_DIR/rescan_udp_proxies.py --input $CFG_DIR/vless_proxies.txt --output $CFG_DIR/udp_proxies.txt
+  - Every 6h (full proxy refresh):      OPENCODE2API_VPN_DIR=$VPN_DIR python3 $VPN_DIR/refresh_vless_pool.py
 EOF
