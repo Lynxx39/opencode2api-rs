@@ -37,7 +37,13 @@ That single script:
 3. Starts `bun_tls_relay.js` and `opencode2api-rs` automatically (`systemd` if available, else `nohup`). WARP registration and rotation start right away.
 4. Adds the `opencode2api-rs` dynamic provider to `~/.config/opencode/opencode.jsonc` (if missing or plain JSON; prints the snippet if JSONC comments are present).
 
-Optional flags: `RUN_FARM=0`, `AUTO_INSTALL=0`, `AUTO_START=0`, `AUTO_OPENCODE_CFG=0`, `FORCE_BUILD=1`. *(On Windows PC without native Linux, run inside WSL2 Ubuntu.)*
+Optional flags: `RUN_FARM=0`, `AUTO_INSTALL=0`, `AUTO_START=0`, `AUTO_OPENCODE_CFG=0`, `FORCE_BUILD=1`.
+
+**Windows (PowerShell):**
+```powershell
+git clone https://github.com/Lynxx39/opencode2api-rs.git; cd opencode2api-rs; powershell -ExecutionPolicy Bypass -File scripts\setup.ps1
+```
+*(Installs `bun`/`sing-box`, builds `opencode2api-rs.exe`, creates config, configures OpenCode, and starts both processes. For automatic VLESS/UDP proxy farming, use WSL2 Ubuntu with `bash scripts/setup.sh`.)*
 
 ## Key Config & Scripts
 
