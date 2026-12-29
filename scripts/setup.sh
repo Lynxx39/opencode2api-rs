@@ -216,7 +216,6 @@ cat <<EOF
          }
        }
      }
-   (Or copy $REPO_DIR/opencode-plugin/ into ~/.config/opencode/plugins/opencode2api-rs/ with OPENCODE2API_KEY=$ACTIVE_KEY)
 4. Recommended Linux sysctl (prevent ephemeral port collisions with sing-box 10811-20250):
      echo -e "net.ipv4.ip_local_port_range = 21000 65535\nnet.ipv4.ip_local_reserved_ports = 10811-20250" | sudo tee /etc/sysctl.d/99-opencode2api-ports.conf
      sudo sysctl --system

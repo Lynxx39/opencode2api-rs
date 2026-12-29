@@ -9,7 +9,7 @@ Low-memory Rust rewrite of `opencode2api`: a headless OpenAI- and Anthropic-comp
 - `InFlightGuard` draining (no mid-stream cut on `429`), `UdpLease` exclusive relay leasing, 15s keepalive, healthy-exit-first routing, and `429` refill jitter.
 - Paired with loopback `bun_tls_relay.js` (`2.8 KB`) to preserve Bun's TLS JA4 fingerprint.
 - Auto-merges required OpenCode v2 tools and retries transparently on `429`, `5xx`, and `RegionError` before the first SSE chunk.
-- Includes `scripts/` proxy-farming pipeline and a zero-dependency `opencode-plugin/`.
+- Includes `scripts/` proxy-farming pipeline (`harvest_v2ray.py`, `refresh_vless_pool.py`, `rescan_udp_proxies.py`, `setup.sh`).
 
 ## Go vs Rust (Measured on 1.8 GiB ARM64 STB)
 
@@ -44,18 +44,8 @@ Low-memory Rust rewrite of `opencode2api`: a headless OpenAI- and Anthropic-comp
    ```
    WARP registration and rotation start automatically once running.
 
-4. **Connect OpenCode (choose one)**
-   - **Plugin (`opencode-plugin/` or `opencode-plugin.zip` in Releases):** adds `opencode2api_status` & `opencode2api_models` tools and auto-registers the `opencode2api-rs` provider in OpenCode 2.x (`ctx.config.transform`). No background loops or startup calls.
-     ```powershell
-     # Windows
-     Copy-Item -Recurse -Force ".\opencode-plugin" "$env:USERPROFILE\.config\opencode\plugins\opencode2api-rs"
-     ```
-     ```bash
-     # Linux / macOS
-     cp -r ./opencode-plugin ~/.config/opencode/plugins/opencode2api-rs
-     ```
-   - **Manual `opencode.jsonc`:** paste the provider block printed at the end of `setup.sh` (`"baseURL": "http://127.0.0.1:20129/v1"`, `"dynamic": true`).
-   - Env vars for the plugin: `OPENCODE2API_URL` (default `http://127.0.0.1:20129`), `OPENCODE2API_KEY` (only needed if `server_keys` is non-empty).
+4. **Connect OpenCode**
+   Paste the `opencode.jsonc` provider block printed at the end of `setup.sh` (`"baseURL": "http://127.0.0.1:20129/v1"`, `"dynamic": true`).
 
 ## Key Config & Scripts
 
