@@ -115,6 +115,8 @@ curl http://127.0.0.1:20129/v1/chat/completions \
 - Keep `opencode2api-rs` and `bun_tls_relay.js` bound to loopback (`127.0.0.1`) unless protected by strong `server_keys` and an authenticating reverse proxy.
 - `bun_tls_relay.js` strictly restricts forwarding to `https://opencode.ai/inference/` and `/zen/`.
 
-## License
+## License & Credits
 
-TBD (add LICENSE matching upstream `opencode2api` when publishing the fork).
+Licensed under the [GNU General Public License v3.0 (GPL-3.0)](LICENSE).
+
+Inspired by and ported in Rust from the Go project [jasonxu114514/opencode2api](https://github.com/jasonxu114514/opencode2api) (GPL-3.0).
