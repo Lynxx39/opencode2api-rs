@@ -170,6 +170,10 @@ pub struct PerformanceConfig {
     pub stream_idle_timeout_seconds: u64,
     #[serde(default = "default_stream_max_seconds")]
     pub stream_max_seconds: u64,
+    #[serde(default = "default_max_concurrent_requests")]
+    pub max_concurrent_requests: usize,
+    #[serde(default = "default_max_concurrent_uploads")]
+    pub max_concurrent_uploads: usize,
 }
 
 impl Default for PerformanceConfig {
@@ -183,6 +187,8 @@ impl Default for PerformanceConfig {
             first_event_timeout_seconds: default_first_event_timeout(),
             stream_idle_timeout_seconds: default_stream_idle_timeout(),
             stream_max_seconds: default_stream_max_seconds(),
+            max_concurrent_requests: default_max_concurrent_requests(),
+            max_concurrent_uploads: default_max_concurrent_uploads(),
         }
     }
 }
@@ -210,6 +216,12 @@ fn default_stream_idle_timeout() -> u64 {
 }
 fn default_stream_max_seconds() -> u64 {
     300
+}
+fn default_max_concurrent_requests() -> usize {
+    64
+}
+fn default_max_concurrent_uploads() -> usize {
+    16
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

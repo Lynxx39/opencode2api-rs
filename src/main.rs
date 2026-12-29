@@ -168,8 +168,14 @@ async fn main() {
         }
     };
 
+    let max_reqs = cfg.performance.max_concurrent_requests.clamp(1, 256);
+    let max_uploads = cfg.performance.max_concurrent_uploads.clamp(1, 64);
     let state = Arc::new(AppState {
         egress: gateway::EgressPool::new(&cfg, client.clone(), warp_pool.clone()),
+        req_sem: Arc::new(tokio::sync::Semaphore::new(max_reqs)),
+        upload_sem: Arc::new(tokio::sync::Semaphore::new(max_uploads)),
+        max_concurrent_requests: max_reqs,
+        max_concurrent_uploads: max_uploads,
         cfg,
         catalog,
         warp_pool: warp_pool.clone(),

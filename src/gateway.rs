@@ -315,6 +315,10 @@ pub struct AppState {
     pub egress: EgressPool,
     pub catalog: Arc<ModelCatalog>,
     pub warp_pool: Option<Arc<WarpPool>>,
+    pub req_sem: Arc<tokio::sync::Semaphore>,
+    pub upload_sem: Arc<tokio::sync::Semaphore>,
+    pub max_concurrent_requests: usize,
+    pub max_concurrent_uploads: usize,
     pub started_at: Instant,
 }
 
@@ -339,6 +343,10 @@ struct HealthResponse {
     version: &'static str,
     uptime_seconds: u64,
     models_cached: usize,
+    active_requests: usize,
+    max_concurrent_requests: usize,
+    active_uploads: usize,
+    max_concurrent_uploads: usize,
     egress_proxies_loaded: usize,
     egress_proxies_cooling: usize,
     warp: Option<HealthWarp>,
@@ -408,12 +416,22 @@ async fn handle_health(State(state): State<Arc<AppState>>) -> Json<HealthRespons
         }
     });
     let ready = models_cached > 0;
+    let active_requests = state
+        .max_concurrent_requests
+        .saturating_sub(state.req_sem.available_permits());
+    let active_uploads = state
+        .max_concurrent_uploads
+        .saturating_sub(state.upload_sem.available_permits());
     Json(HealthResponse {
         status: if ready { "ok" } else { "starting" },
         ready,
         version: env!("CARGO_PKG_VERSION"),
         uptime_seconds: state.started_at.elapsed().as_secs(),
         models_cached,
+        active_requests,
+        max_concurrent_requests: state.max_concurrent_requests,
+        active_uploads,
+        max_concurrent_uploads: state.max_concurrent_uploads,
         egress_proxies_loaded,
         egress_proxies_cooling,
         warp,
@@ -432,25 +450,25 @@ async fn handle_models(State(state): State<Arc<AppState>>, headers: HeaderMap) -
 async fn handle_chat_completions(
     state: State<Arc<AppState>>,
     headers: HeaderMap,
-    payload: Json<Value>,
+    raw_body: Bytes,
 ) -> Response {
-    handle_inference(state, headers, payload, Lane::Chat).await
+    handle_inference(state, headers, raw_body, Lane::Chat).await
 }
 
 async fn handle_messages(
     state: State<Arc<AppState>>,
     headers: HeaderMap,
-    payload: Json<Value>,
+    raw_body: Bytes,
 ) -> Response {
-    handle_inference(state, headers, payload, Lane::Messages).await
+    handle_inference(state, headers, raw_body, Lane::Messages).await
 }
 
 async fn handle_responses(
     state: State<Arc<AppState>>,
     headers: HeaderMap,
-    payload: Json<Value>,
+    raw_body: Bytes,
 ) -> Response {
-    handle_inference(state, headers, payload, Lane::Responses).await
+    handle_inference(state, headers, raw_body, Lane::Responses).await
 }
 
 fn official_v2_tools(lane: Lane) -> Vec<Value> {
@@ -780,12 +798,57 @@ fn inject_official_prompt(payload: &mut Value, lane: Lane, model: &str) {
 async fn handle_inference(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Json(mut payload): Json<Value>,
+    raw_body: Bytes,
     lane: Lane,
 ) -> Response {
     if !state.cfg.is_authorized(extract_bearer(&headers)) {
         return error_response(StatusCode::UNAUTHORIZED, "invalid API key", "authentication_error");
     }
+
+    // Hard admission cap protects the 1.8 GiB host from runaway concurrency storms.
+    let Ok(_req_permit) = Arc::clone(&state.req_sem).try_acquire_owned() else {
+        let mut resp = error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "gateway busy: max concurrent requests reached; retry shortly",
+            "overloaded_error",
+        );
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, "2".parse().unwrap());
+        return resp;
+    };
+
+    let started = Instant::now();
+    let total_deadline = Duration::from_secs(state.cfg.retry.timeout_seconds.max(10));
+
+    // Gate JSON DOM expansion + large-body upload under upload_sem so 50 simultaneous
+    // 2-3 MB requests cannot spike heap past cgroup MemoryMax.
+    let mut upload_permit = match tokio::time::timeout(
+        total_deadline,
+        Arc::clone(&state.upload_sem).acquire_owned(),
+    )
+    .await
+    {
+        Ok(Ok(p)) => Some(p),
+        _ => {
+            return error_response(
+                StatusCode::GATEWAY_TIMEOUT,
+                "request queue deadline exceeded",
+                "upstream_timeout",
+            );
+        }
+    };
+
+    let mut payload: Value = match serde_json::from_slice(&raw_body) {
+        Ok(v) => v,
+        Err(e) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                format!("invalid JSON body: {e}"),
+                "invalid_request_error",
+            );
+        }
+    };
+    drop(raw_body);
     if !payload.is_object() {
         return error_response(
             StatusCode::BAD_REQUEST,
@@ -880,7 +943,6 @@ async fn handle_inference(
     } else {
         state.cfg.retry.max_attempts.max(1)
     };
-    let total_deadline = Duration::from_secs(state.cfg.retry.timeout_seconds.max(10));
     let target_header_secs = if payload_len >= 256 * 1024 { 45 } else { 25 };
     let header_timeout = Duration::from_secs(
         state
@@ -889,7 +951,6 @@ async fn handle_inference(
             .attempt_timeout_seconds
             .clamp(10, target_header_secs),
     );
-    let started = Instant::now();
 
     let mut last_status = StatusCode::BAD_GATEWAY;
     let mut last_err = String::new();
@@ -901,17 +962,36 @@ async fn handle_inference(
         RELAY_CLIENT.get_or_init(|| {
             Client::builder()
                 .connect_timeout(Duration::from_secs(3))
-                .pool_max_idle_per_host(16)
+                .pool_max_idle_per_host(32)
                 .build()
                 .unwrap_or_else(|_| Client::new())
         })
     });
 
     for attempt in 1..=max_attempts {
-        if started.elapsed() >= total_deadline {
+        let rem_deadline = total_deadline.saturating_sub(started.elapsed());
+        if rem_deadline.is_zero() {
             last_err = "request retry deadline exceeded".to_string();
             break;
         }
+        // Re-acquire upload_sem between retries so one unlucky 429 chain yields
+        // fairly to other waiting sessions.
+        let attempt_upload_permit = match upload_permit.take() {
+            Some(p) => p,
+            None => match tokio::time::timeout(
+                rem_deadline,
+                Arc::clone(&state.upload_sem).acquire_owned(),
+            )
+            .await
+            {
+                Ok(Ok(p)) => p,
+                _ => {
+                    last_status = StatusCode::GATEWAY_TIMEOUT;
+                    last_err = "request retry queue deadline exceeded".to_string();
+                    break;
+                }
+            },
+        };
         let (proxy_label, mode, client, inflight_guard) = state.egress.next_client();
         let warp_port = proxy_label
             .as_deref()
@@ -947,7 +1027,12 @@ async fn handle_inference(
         };
         let send_fut = req_builder.body(payload_bytes.clone()).send();
 
-        let resp = match tokio::time::timeout(header_timeout, send_fut).await {
+        let resp_res = tokio::time::timeout(header_timeout, send_fut).await;
+        // Request body upload is done once headers arrive (or fail); release upload_sem
+        // immediately so slow first-event thinking or streaming never blocks other sessions.
+        drop(attempt_upload_permit);
+
+        let resp = match resp_res {
             Ok(Ok(r)) => r,
             Ok(Err(e)) => {
                 if let Some(ref p) = proxy_label {
@@ -1070,8 +1155,8 @@ async fn handle_inference(
                 let max_deadline = stream_max_dur.map(|d| Instant::now() + d);
                 let model_log = model.clone();
                 let tail = futures_util::stream::unfold(
-                    (raw_stream, inflight_guard, stream_idle_timeout, max_deadline, model_log, false),
-                    |(mut s, guard, idle_dur, max_dl, m, done)| async move {
+                    (raw_stream, inflight_guard, _req_permit, stream_idle_timeout, max_deadline, model_log, false),
+                    |(mut s, guard, req_permit, idle_dur, max_dl, m, done)| async move {
                         if done {
                             return None;
                         }
@@ -1085,7 +1170,7 @@ async fn handle_inference(
                                             std::io::ErrorKind::TimedOut,
                                             "stream max duration exceeded",
                                         )),
-                                        (s, guard, idle_dur, max_dl, m, true),
+                                        (s, guard, req_permit, idle_dur, max_dl, m, true),
                                     ));
                                 }
                                 idle_dur.min(rem)
@@ -1094,11 +1179,11 @@ async fn handle_inference(
                         };
                         match tokio::time::timeout(wait, s.next()).await {
                             Ok(Some(Ok(chunk))) => {
-                                Some((Ok(chunk), (s, guard, idle_dur, max_dl, m, false)))
+                                Some((Ok(chunk), (s, guard, req_permit, idle_dur, max_dl, m, false)))
                             }
                             Ok(Some(Err(e))) => Some((
                                 Err(std::io::Error::other(e.to_string())),
-                                (s, guard, idle_dur, max_dl, m, true),
+                                (s, guard, req_permit, idle_dur, max_dl, m, true),
                             )),
                             Ok(None) => None,
                             Err(_) => {
@@ -1110,7 +1195,7 @@ async fn handle_inference(
                                 warn!(model = %m, reason = msg, "terminating stalled stream");
                                 Some((
                                     Err(std::io::Error::new(std::io::ErrorKind::TimedOut, msg)),
-                                    (s, guard, idle_dur, max_dl, m, true),
+                                    (s, guard, req_permit, idle_dur, max_dl, m, true),
                                 ))
                             }
                         }

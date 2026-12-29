@@ -48,6 +48,8 @@ Copy `config.example.json` to `config.rs.json` and edit it:
 - `performance.first_event_timeout_seconds`: Max wait for the first non-empty SSE chunk (default `60s`, clamped `15..=300`); retries on the next exit transparently if stalled.
 - `performance.stream_idle_timeout_seconds`: Max silence gap between SSE chunks (default `120s`, clamped `15..=600`).
 - `performance.stream_max_seconds`: Hard total wall-clock cap per stream (default `300s`, `0` to disable, else clamped `30..=1800`).
+- `performance.max_concurrent_requests`: Admission cap for concurrent active requests/streams (default `64`, clamped `1..=256`); excess receives `503` + `Retry-After: 2`.
+- `performance.max_concurrent_uploads`: Caps simultaneous JSON DOM parses and upstream body uploads (default `16`, clamped `1..=64`); released as soon as upstream headers arrive so all active sessions continue streaming in parallel.
 - `reasoning.effort` / `reasoning.effort_by_model`: Default `reasoning_effort` injected when omitted.
 
 ### 2. Run

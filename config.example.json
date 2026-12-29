@@ -37,7 +37,9 @@
     "attempt_timeout_seconds": 180,
     "first_event_timeout_seconds": 60,
     "stream_idle_timeout_seconds": 120,
-    "stream_max_seconds": 300
+    "stream_max_seconds": 300,
+    "max_concurrent_requests": 64,
+    "max_concurrent_uploads": 16
   },
   "models": {
     "refresh_seconds": 300,
