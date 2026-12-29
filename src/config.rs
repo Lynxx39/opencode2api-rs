@@ -164,6 +164,12 @@ pub struct PerformanceConfig {
     pub connect_timeout_seconds: u64,
     #[serde(default = "default_attempt_timeout")]
     pub attempt_timeout_seconds: u64,
+    #[serde(default = "default_first_event_timeout")]
+    pub first_event_timeout_seconds: u64,
+    #[serde(default = "default_stream_idle_timeout")]
+    pub stream_idle_timeout_seconds: u64,
+    #[serde(default = "default_stream_max_seconds")]
+    pub stream_max_seconds: u64,
 }
 
 impl Default for PerformanceConfig {
@@ -174,6 +180,9 @@ impl Default for PerformanceConfig {
             idle_conn_timeout_seconds: default_idle_timeout(),
             connect_timeout_seconds: default_connect_timeout(),
             attempt_timeout_seconds: default_attempt_timeout(),
+            first_event_timeout_seconds: default_first_event_timeout(),
+            stream_idle_timeout_seconds: default_stream_idle_timeout(),
+            stream_max_seconds: default_stream_max_seconds(),
         }
     }
 }
@@ -192,6 +201,15 @@ fn default_connect_timeout() -> u64 {
 }
 fn default_attempt_timeout() -> u64 {
     60
+}
+fn default_first_event_timeout() -> u64 {
+    60
+}
+fn default_stream_idle_timeout() -> u64 {
+    120
+}
+fn default_stream_max_seconds() -> u64 {
+    300
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

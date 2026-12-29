@@ -45,6 +45,9 @@ Copy `config.example.json` to `config.rs.json` and edit it:
 - `warp.udp_proxy_file`: Newline-delimited `host:port` SOCKS5 proxies supporting `UDP ASSOCIATE` for WireGuard tunnels.
 - `warp.bun_relay_url`: Loopback URL of `bun_tls_relay.js` (e.g. `http://127.0.0.1:20141`).
 - `performance.attempt_timeout_seconds`: Caps per-attempt header wait (scaled `25s` for `<256 KiB` bodies, `45s` for `>=256 KiB` bodies).
+- `performance.first_event_timeout_seconds`: Max wait for the first non-empty SSE chunk (default `60s`, clamped `15..=300`); retries on the next exit transparently if stalled.
+- `performance.stream_idle_timeout_seconds`: Max silence gap between SSE chunks (default `120s`, clamped `15..=600`).
+- `performance.stream_max_seconds`: Hard total wall-clock cap per stream (default `300s`, `0` to disable, else clamped `30..=1800`).
 - `reasoning.effort` / `reasoning.effort_by_model`: Default `reasoning_effort` injected when omitted.
 
 ### 2. Run

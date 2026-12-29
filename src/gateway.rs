@@ -970,21 +970,27 @@ async fn handle_inference(
 
         let status = resp.status();
         if status.is_success() {
-            if let Some(ref p) = proxy_label {
-                state.egress.mark_success(p);
-            }
-            let elapsed_ms = started.elapsed().as_millis();
-            info!(
-                status = status.as_u16(),
-                model = %model,
-                mode = %mode,
-                proxy = ?proxy_label,
-                req_bytes = payload_len,
-                stream = client_wants_stream,
-                attempts = attempt,
-                duration_ms = elapsed_ms as u64,
-                "request routed"
+            let first_event_timeout = Duration::from_secs(
+                state
+                    .cfg
+                    .performance
+                    .first_event_timeout_seconds
+                    .clamp(15, 300),
             );
+            let stream_idle_timeout = Duration::from_secs(
+                state
+                    .cfg
+                    .performance
+                    .stream_idle_timeout_seconds
+                    .clamp(15, 600),
+            );
+            let stream_max_dur = if state.cfg.performance.stream_max_seconds == 0 {
+                None
+            } else {
+                Some(Duration::from_secs(
+                    state.cfg.performance.stream_max_seconds.clamp(30, 1800),
+                ))
+            };
 
             if client_wants_stream {
                 let mut response_builder = Response::builder().status(status);
@@ -997,25 +1003,153 @@ async fn handle_inference(
                 response_builder = response_builder
                     .header(header::CACHE_CONTROL, "no-cache")
                     .header("x-accel-buffering", "no");
-                let stream = resp.bytes_stream().map(move |chunk| {
-                    // Hold the in-flight lease until the SSE stream ends or disconnects.
-                    let _keep = &inflight_guard;
-                    chunk.map_err(|e| std::io::Error::other(e.to_string()))
-                });
+
+                let mut raw_stream = resp.bytes_stream();
+                let first_deadline = Instant::now() + first_event_timeout;
+                let first_chunk = loop {
+                    let rem = first_deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break Err("first-event timeout");
+                    }
+                    match tokio::time::timeout(rem, raw_stream.next()).await {
+                        Ok(Some(Ok(b))) if !b.is_empty() => break Ok(b),
+                        Ok(Some(Ok(_))) => continue,
+                        Ok(Some(Err(e))) => {
+                            last_err = format!("upstream stream error before first event: {e}");
+                            break Err("stream error before first event");
+                        }
+                        Ok(None) => {
+                            last_err = "upstream closed stream before first event".to_string();
+                            break Err("empty stream");
+                        }
+                        Err(_) => {
+                            last_err = format!(
+                                "upstream first-event timeout after {}s",
+                                first_event_timeout.as_secs()
+                            );
+                            break Err("first-event timeout");
+                        }
+                    }
+                };
+
+                let first_bytes = match first_chunk {
+                    Ok(b) => b,
+                    Err(reason) => {
+                        if let Some(ref p) = proxy_label {
+                            state.egress.mark_cooldown(p, false);
+                        }
+                        last_status = StatusCode::GATEWAY_TIMEOUT;
+                        warn!(
+                            attempt,
+                            model = %model,
+                            mode = %mode,
+                            proxy = ?proxy_label,
+                            reason,
+                            "retrying stream on next exit"
+                        );
+                        continue;
+                    }
+                };
+
+                if let Some(ref p) = proxy_label {
+                    state.egress.mark_success(p);
+                }
+                let elapsed_ms = started.elapsed().as_millis();
+                info!(
+                    status = status.as_u16(),
+                    model = %model,
+                    mode = %mode,
+                    proxy = ?proxy_label,
+                    req_bytes = payload_len,
+                    stream = true,
+                    attempts = attempt,
+                    duration_ms = elapsed_ms as u64,
+                    "request routed"
+                );
+
+                let max_deadline = stream_max_dur.map(|d| Instant::now() + d);
+                let model_log = model.clone();
+                let tail = futures_util::stream::unfold(
+                    (raw_stream, inflight_guard, stream_idle_timeout, max_deadline, model_log, false),
+                    |(mut s, guard, idle_dur, max_dl, m, done)| async move {
+                        if done {
+                            return None;
+                        }
+                        let wait = match max_dl {
+                            Some(dl) => {
+                                let rem = dl.saturating_duration_since(Instant::now());
+                                if rem.is_zero() {
+                                    warn!(model = %m, "stream max duration exceeded; closing");
+                                    return Some((
+                                        Err(std::io::Error::new(
+                                            std::io::ErrorKind::TimedOut,
+                                            "stream max duration exceeded",
+                                        )),
+                                        (s, guard, idle_dur, max_dl, m, true),
+                                    ));
+                                }
+                                idle_dur.min(rem)
+                            }
+                            None => idle_dur,
+                        };
+                        match tokio::time::timeout(wait, s.next()).await {
+                            Ok(Some(Ok(chunk))) => {
+                                Some((Ok(chunk), (s, guard, idle_dur, max_dl, m, false)))
+                            }
+                            Ok(Some(Err(e))) => Some((
+                                Err(std::io::Error::other(e.to_string())),
+                                (s, guard, idle_dur, max_dl, m, true),
+                            )),
+                            Ok(None) => None,
+                            Err(_) => {
+                                let msg = if max_dl.is_some_and(|dl| Instant::now() >= dl) {
+                                    "stream max duration exceeded"
+                                } else {
+                                    "stream idle timeout"
+                                };
+                                warn!(model = %m, reason = msg, "terminating stalled stream");
+                                Some((
+                                    Err(std::io::Error::new(std::io::ErrorKind::TimedOut, msg)),
+                                    (s, guard, idle_dur, max_dl, m, true),
+                                ))
+                            }
+                        }
+                    },
+                );
+                let combined =
+                    futures_util::stream::once(async move { Ok::<Bytes, std::io::Error>(first_bytes) })
+                        .chain(tail);
                 return response_builder
-                    .body(Body::from_stream(stream))
+                    .body(Body::from_stream(combined))
                     .unwrap_or_else(|e| {
                         error_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string(), "server_error")
                     });
             }
+
+            if let Some(ref p) = proxy_label {
+                state.egress.mark_success(p);
+            }
+            let elapsed_ms = started.elapsed().as_millis();
+            info!(
+                status = status.as_u16(),
+                model = %model,
+                mode = %mode,
+                proxy = ?proxy_label,
+                req_bytes = payload_len,
+                stream = false,
+                attempts = attempt,
+                duration_ms = elapsed_ms as u64,
+                "request routed"
+            );
 
             let is_sse = resp
                 .headers()
                 .get(header::CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|ct| ct.contains("text/event-stream"));
-            return match resp.bytes().await {
-                Ok(b) => {
+            let body_timeout = stream_max_dur.unwrap_or(Duration::from_secs(300));
+            return match tokio::time::timeout(body_timeout, resp.bytes()).await {
+                Ok(Ok(b)) => {
                     if is_sse && matches!(lane, Lane::Chat) {
                         let txt = String::from_utf8_lossy(&b);
                         let collapsed = collapse_chat_sse(&txt, &model);
@@ -1034,10 +1168,15 @@ async fn handle_inference(
                             })
                     }
                 }
-                Err(e) => error_response(
+                Ok(Err(e)) => error_response(
                     StatusCode::BAD_GATEWAY,
                     format!("read upstream body: {e}"),
                     "upstream_error",
+                ),
+                Err(_) => error_response(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    format!("upstream body timeout after {}s", body_timeout.as_secs()),
+                    "upstream_timeout",
                 ),
             };
         }

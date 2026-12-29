@@ -34,7 +34,10 @@
     "max_idle_conns_per_host": 64,
     "idle_conn_timeout_seconds": 90,
     "connect_timeout_seconds": 8,
-    "attempt_timeout_seconds": 180
+    "attempt_timeout_seconds": 180,
+    "first_event_timeout_seconds": 60,
+    "stream_idle_timeout_seconds": 120,
+    "stream_max_seconds": 300
   },
   "models": {
     "refresh_seconds": 300,
