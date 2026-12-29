@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -16,7 +16,7 @@ use smoltcp::storage::RingBuffer;
 use smoltcp::time::Instant;
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpListenEndpoint};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
@@ -498,6 +498,137 @@ async fn handle_client(
     pump_tunnel_stream(stream, conn).await
 }
 
+async fn resolve_aaaa_dns_fallback(host: &str) -> Option<Ipv6Addr> {
+    let key = host.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return None;
+    }
+    static CACHE: OnceLock<Mutex<HashMap<String, (Ipv6Addr, std::time::Instant)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ip, exp)) = guard.get(&key) {
+            if *exp > std::time::Instant::now() {
+                return Some(*ip);
+            }
+        }
+    }
+
+    // Minimal RFC 1035 AAAA query (Windows getaddrinfo often filters AAAA when host is IPv4-only).
+    let mut pkt = Vec::with_capacity(64);
+    pkt.extend_from_slice(&[0x4b, 0x29, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    for label in key.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return None;
+        }
+        pkt.push(label.len() as u8);
+        pkt.extend_from_slice(label.as_bytes());
+    }
+    pkt.extend_from_slice(&[0x00, 0x00, 0x1c, 0x00, 0x01]); // root, QTYPE=AAAA (28), QCLASS=IN
+
+    let sock = UdpSocket::bind("0.0.0.0:0").await.ok()?;
+    let mut buf = [0u8; 512];
+    for ns in ["1.1.1.1:53", "8.8.8.8:53"] {
+        if sock.send_to(&pkt, ns).await.is_err() {
+            continue;
+        }
+        let Ok(Ok((n, _))) = tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut buf)).await else {
+            continue;
+        };
+        if n < 12 || buf[0] != 0x4b || buf[1] != 0x29 {
+            continue;
+        }
+        let qdcount = u16::from_be_bytes([buf[4], buf[5]]) as usize;
+        let ancount = u16::from_be_bytes([buf[6], buf[7]]) as usize;
+        let mut off = 12usize;
+        let skip_name = |data: &[u8], mut p: usize| -> Option<usize> {
+            for _ in 0..64 {
+                if p >= data.len() {
+                    return None;
+                }
+                let l = data[p];
+                if l == 0 {
+                    return Some(p + 1);
+                }
+                if (l & 0xc0) == 0xc0 {
+                    return if p + 2 <= data.len() { Some(p + 2) } else { None };
+                }
+                p += 1 + l as usize;
+            }
+            None
+        };
+        let mut ok = true;
+        for _ in 0..qdcount {
+            match skip_name(&buf[..n], off) {
+                Some(next) if next + 4 <= n => off = next + 4,
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
+            continue;
+        }
+        for _ in 0..ancount {
+            let Some(after_name) = skip_name(&buf[..n], off) else {
+                break;
+            };
+            if after_name + 10 > n {
+                break;
+            }
+            let rtype = u16::from_be_bytes([buf[after_name], buf[after_name + 1]]);
+            let rclass = u16::from_be_bytes([buf[after_name + 2], buf[after_name + 3]]);
+            let rdlen = u16::from_be_bytes([buf[after_name + 8], buf[after_name + 9]]) as usize;
+            let rdata = after_name + 10;
+            if rdata + rdlen > n {
+                break;
+            }
+            if rtype == 28 && rclass == 1 && rdlen == 16 {
+                let mut octets = [0u8; 16];
+                octets.copy_from_slice(&buf[rdata..rdata + 16]);
+                let ip = Ipv6Addr::from(octets);
+                if let Ok(mut guard) = cache.lock() {
+                    guard.insert(key, (ip, std::time::Instant::now() + Duration::from_secs(300)));
+                }
+                return Some(ip);
+            }
+            off = rdata + rdlen;
+        }
+    }
+    None
+}
+
+async fn resolve_for_stack(host: &str, port: u16, stack: Stack, use_v6: bool) -> Option<SocketAddr> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Some(SocketAddr::new(ip, port));
+    }
+    let mut chosen: Option<SocketAddr> = None;
+    if let Ok(iter) = tokio::net::lookup_host((host, port)).await {
+        for sa in iter {
+            let is_v6 = sa.is_ipv6();
+            if stack == Stack::Ipv6 && use_v6 {
+                if is_v6 {
+                    chosen = Some(sa);
+                    break;
+                }
+            } else if stack == Stack::Ipv4 && !use_v6 {
+                if !is_v6 {
+                    chosen = Some(sa);
+                    break;
+                }
+            } else if chosen.is_none() || (is_v6 && use_v6 && !chosen.unwrap().is_ipv6()) {
+                chosen = Some(sa);
+            }
+        }
+    }
+    if chosen.is_none() && use_v6 && matches!(stack, Stack::Ipv6 | Stack::Dual) {
+        if let Some(ip6) = resolve_aaaa_dns_fallback(host).await {
+            chosen = Some(SocketAddr::new(IpAddr::V6(ip6), port));
+        }
+    }
+    chosen
+}
+
 async fn handle_http_connect(
     stream: &mut TcpStream,
     stack: Stack,
@@ -536,24 +667,7 @@ async fn handle_http_connect(
     let port: u16 = port_str
         .parse()
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "CONNECT bad port"))?;
-    let iter = tokio::net::lookup_host((host, port)).await?;
-    let mut chosen: Option<SocketAddr> = None;
-    for sa in iter {
-        let is_v6 = sa.is_ipv6();
-        if stack == Stack::Ipv6 && use_v6 {
-            if is_v6 {
-                chosen = Some(sa);
-                break;
-            }
-        } else if stack == Stack::Ipv4 && !use_v6 {
-            if !is_v6 {
-                chosen = Some(sa);
-                break;
-            }
-        } else if chosen.is_none() || (is_v6 && use_v6 && !chosen.unwrap().is_ipv6()) {
-            chosen = Some(sa);
-        }
-    }
+    let chosen = resolve_for_stack(host, port, stack, use_v6).await;
     chosen
         .map(|sa| (sa, leftover))
         .ok_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "CONNECT DNS failed"))
@@ -646,31 +760,9 @@ async fn read_target(
 
     let mut addr = match ip_direct {
         Some(ip) => SocketAddr::new(ip, port),
-        None => {
-            let iter = tokio::net::lookup_host((host.as_str(), port))
-                .await
-                .map_err(|_| 4u8)?;
-            let mut chosen: Option<SocketAddr> = None;
-            for sa in iter {
-                let is_v6 = sa.is_ipv6();
-                if stack == Stack::Ipv6 && use_v6 {
-                    if is_v6 {
-                        chosen = Some(sa);
-                        break;
-                    }
-                } else if stack == Stack::Ipv4 && !use_v6 {
-                    if !is_v6 {
-                        chosen = Some(sa);
-                        break;
-                    }
-                } else if chosen.is_none() {
-                    chosen = Some(sa);
-                } else if is_v6 && use_v6 && !chosen.unwrap().is_ipv6() {
-                    chosen = Some(sa);
-                }
-            }
-            chosen.ok_or(4u8)?
-        }
+        None => resolve_for_stack(host.as_str(), port, stack, use_v6)
+            .await
+            .ok_or(4u8)?,
     };
     if !use_v6 && addr.is_ipv6() {
         let v6 = match addr.ip() {
