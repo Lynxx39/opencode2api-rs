@@ -955,7 +955,7 @@ async fn handle_inference(
     inject_official_prompt(&mut payload, lane, &model);
 
     let _seq = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
-    let session_id = headers
+    let mut session_id = headers
         .get("x-opencode-session")
         .or_else(|| headers.get("x-opencode-session-id"))
         .and_then(|v| v.to_str().ok())
@@ -963,14 +963,14 @@ async fn handle_inference(
         .filter(|s| is_canonical_session_id(s))
         .map(str::to_string)
         .unwrap_or_else(mint_canonical_session_id);
-    let child_session_id = headers
+    let mut child_session_id = headers
         .get("x-opencode-session-id")
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| is_canonical_session_id(s))
         .map(str::to_string)
         .unwrap_or_else(|| session_id.clone());
-    let project_hex = headers
+    let mut project_hex = headers
         .get("x-opencode-project")
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
@@ -1432,6 +1432,13 @@ async fn handle_inference(
                     .mark_cooldown(p, status == StatusCode::TOO_MANY_REQUESTS || is_region_error);
             }
             if attempt < max_attempts {
+                if status == StatusCode::TOO_MANY_REQUESTS {
+                    // Rotate session/project identifiers on 429 so a flagged session
+                    // doesn't burn all 48 WARP exits with identical affinity headers.
+                    session_id = mint_canonical_session_id();
+                    child_session_id = session_id.clone();
+                    project_hex = mint_project_hex();
+                }
                 let log_err: String = snippet
                     .replace(['\r', '\n'], " ")
                     .chars()
