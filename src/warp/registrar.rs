@@ -93,7 +93,7 @@ impl Registrar {
             return Vec::new();
         };
         let mtime = meta.modified().ok();
-        let mut st = self.proxy_state.lock().unwrap();
+        let mut st = self.proxy_state.lock().unwrap_or_else(|e| e.into_inner());
         if st.loaded && st.mtime == mtime {
             return st.list.clone();
         }
@@ -126,7 +126,7 @@ impl Registrar {
     }
 
     fn blocked_remaining(&self) -> Option<Duration> {
-        let guard = self.blocked_till.lock().unwrap();
+        let guard = self.blocked_till.lock().unwrap_or_else(|e| e.into_inner());
         let until = (*guard)?;
         until.checked_duration_since(Instant::now())
     }
@@ -135,7 +135,7 @@ impl Registrar {
         if wait.is_zero() {
             return;
         }
-        let mut guard = self.blocked_till.lock().unwrap();
+        let mut guard = self.blocked_till.lock().unwrap_or_else(|e| e.into_inner());
         let candidate = Instant::now() + wait;
         match *guard {
             Some(existing) if existing >= candidate => {}
@@ -156,7 +156,7 @@ impl Registrar {
         }
 
         let start = {
-            let mut st = self.proxy_state.lock().unwrap();
+            let mut st = self.proxy_state.lock().unwrap_or_else(|e| e.into_inner());
             let s = st.idx % proxies.len();
             st.idx = (st.idx + 16) % proxies.len();
             s
@@ -199,7 +199,7 @@ impl Registrar {
             return Err(format!("rejected malformed proxy address: {proxy_addr:?}"));
         }
         {
-            let st = self.proxy_state.lock().unwrap();
+            let st = self.proxy_state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(c) = st.clients.get(proxy_addr) {
                 return Ok(c.clone());
             }
@@ -215,7 +215,7 @@ impl Registrar {
             .pool_idle_timeout(Duration::from_secs(10))
             .build()
             .map_err(|e| format!("build proxy client: {e}"))?;
-        let mut st = self.proxy_state.lock().unwrap();
+        let mut st = self.proxy_state.lock().unwrap_or_else(|e| e.into_inner());
         if st.clients.len() >= MAX_CACHED_PROXY_CLIENTS {
             st.clients.clear();
         }

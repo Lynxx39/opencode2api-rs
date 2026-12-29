@@ -23,6 +23,19 @@ $env:PATH = "$BinDir;$env:PATH"
 
 function Write-Step($msg) { Write-Host "`n=== $msg ===" -ForegroundColor Cyan }
 
+function Assert-Sha256($path, $expected, $label) {
+  $actual = (Get-FileHash -Algorithm SHA256 -Path $path).Hash.ToLower()
+  if ($actual -ne $expected.ToLower()) {
+    throw "SHA256 mismatch for $label (expected $expected, got $actual)"
+  }
+  Write-Host "  [OK] SHA256 verified for $label"
+}
+
+$BunVersion = "1.5.0"
+$BunSha256  = "a0d14cdac6a3b97cb232fa0786fd371f2634241067e3e6b7f0ed73dcb3054511"
+$SbVersion  = "1.14.12"
+$SbSha256   = "9ac21f14aa2b5e7c9f93109959403fcdbce16932af774e134c34f0ee0da89a47"
+
 try {
   Write-Step "[1/5] Checking & installing missing dependencies"
 
@@ -40,14 +53,15 @@ try {
     Write-Host "  [WARN] python not found and winget unavailable; install Python 3 for auto proxy farming."
   }
 
-  # 1a. Bun (required for bun_tls_relay.js TLS JA4 fingerprint)
+  # 1a. Bun (pinned + SHA256 verified, required for bun_tls_relay.js TLS JA4 fingerprint)
   $bunCmd = Get-Command bun -ErrorAction SilentlyContinue
   if ($bunCmd) {
     Write-Host "  [OK] bun present ($(bun --version))"
   } else {
-    Write-Host "  [INSTALL] bun (official oven-sh/bun windows-x64 release)"
+    Write-Host "  [INSTALL] bun v$BunVersion (official oven-sh/bun windows-x64 release)"
     $bunZip = Join-Path $TmpDir "bun.zip"
-    Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/oven-sh/bun/releases/latest/download/bun-windows-x64.zip" -OutFile $bunZip
+    Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/oven-sh/bun/releases/download/bun-v$BunVersion/bun-windows-x64.zip" -OutFile $bunZip
+    Assert-Sha256 $bunZip $BunSha256 "bun-windows-x64.zip"
     Expand-Archive -Path $bunZip -DestinationPath (Join-Path $TmpDir "bun") -Force
     $bunExe = Get-ChildItem -Path (Join-Path $TmpDir "bun") -Recurse -Filter "bun.exe" | Select-Object -First 1
     if (-not $bunExe) { throw "bun.exe not found inside downloaded archive" }
@@ -55,22 +69,21 @@ try {
     Write-Host "  [OK] bun installed -> $BinDir\bun.exe"
   }
 
-  # 1b. sing-box (optional helper binary for SOCKS5/VLESS proxy pools)
+  # 1b. sing-box (pinned + SHA256 verified, optional helper binary for SOCKS5/VLESS proxy pools)
   $sbCmd = Get-Command sing-box -ErrorAction SilentlyContinue
   $sbLocal = Join-Path $BinDir "sing-box.exe"
   if ($sbCmd -or (Test-Path $sbLocal)) {
     Write-Host "  [OK] sing-box present"
   } else {
-    Write-Host "  [INSTALL] sing-box (official SagerNet/sing-box windows-amd64 release)"
-    $sbMeta = Invoke-RestMethod -UseBasicParsing -Uri "https://api.github.com/repos/SagerNet/sing-box/releases/latest"
-    $sbVer  = $sbMeta.tag_name.TrimStart("v")
+    Write-Host "  [INSTALL] sing-box v$SbVersion (official SagerNet/sing-box windows-amd64 release)"
     $sbZip  = Join-Path $TmpDir "sing-box.zip"
-    Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/SagerNet/sing-box/releases/download/v$sbVer/sing-box-$sbVer-windows-amd64.zip" -OutFile $sbZip
+    Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/SagerNet/sing-box/releases/download/v$SbVersion/sing-box-$SbVersion-windows-amd64.zip" -OutFile $sbZip
+    Assert-Sha256 $sbZip $SbSha256 "sing-box-$SbVersion-windows-amd64.zip"
     Expand-Archive -Path $sbZip -DestinationPath (Join-Path $TmpDir "sb") -Force
     $sbExe = Get-ChildItem -Path (Join-Path $TmpDir "sb") -Recurse -Filter "sing-box.exe" | Select-Object -First 1
     if ($sbExe) {
       Copy-Item -Force $sbExe.FullName $sbLocal
-      Write-Host "  [OK] sing-box v$sbVer installed -> $sbLocal"
+      Write-Host "  [OK] sing-box v$SbVersion installed -> $sbLocal"
     } else {
       Write-Host "  [WARN] sing-box.exe not found in archive; continuing without it."
     }

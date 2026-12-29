@@ -30,11 +30,40 @@ if [ ! -w "$BIN_DIR" ] && [ -z "$SUDO" ]; then
 fi
 export PATH="$BIN_DIR:$PATH"
 
+BUN_VERSION="1.5.0"
+SING_BOX_VERSION="1.14.12"
+
+verify_sha256() {
+  local file="$1" expected="$2" label="$3"
+  if command -v sha256sum >/dev/null 2>&1; then
+    local actual
+    actual="$(sha256sum "$file" | awk '{print $1}')"
+    if [ "$actual" != "$expected" ]; then
+      echo "  [ERROR] SHA256 mismatch for $label (expected $expected, got $actual)"
+      exit 1
+    fi
+    echo "  [OK] SHA256 verified for $label"
+  else
+    echo "  [WARN] sha256sum missing; cannot verify $label"
+    exit 1
+  fi
+}
+
 ARCH_RAW="$(uname -m)"
 case "$ARCH_RAW" in
-  x86_64|amd64)   ARCH_SB="amd64"; ARCH_BUN="x64" ;;
-  aarch64|arm64)  ARCH_SB="arm64"; ARCH_BUN="aarch64" ;;
-  *)              ARCH_SB=""; ARCH_BUN="" ;;
+  x86_64|amd64)
+    ARCH_SB="amd64"; ARCH_BUN="x64"
+    BUN_SHA256="a88270d43012c3dd0bf41f1977af753851c383b179c889ae1dba822c43533b8e"
+    SB_SHA256="46c37c49897680f296d2af2b142ddc02fce6f9db139ffbf51b61389f6c22be2a"
+    ;;
+  aarch64|arm64)
+    ARCH_SB="arm64"; ARCH_BUN="aarch64"
+    BUN_SHA256="24f0230bcb70747cf48920197a22ba4e057d67636381a3a764b6a77f7062f159"
+    SB_SHA256="7dcf7445d816d8a0069255625a70836bb1ff5750c7422d8a13ce74c0a3a19ff6"
+    ;;
+  *)
+    ARCH_SB=""; ARCH_BUN=""; BUN_SHA256=""; SB_SHA256=""
+    ;;
 esac
 
 TMP_DIR="$(mktemp -d)"
@@ -83,13 +112,14 @@ else
   exit 1
 fi
 
-# 1b. Bun (required for bun_tls_relay.js TLS JA4 fingerprint)
+# 1b. Bun (pinned + SHA256 verified, required for bun_tls_relay.js TLS JA4 fingerprint)
 if command -v bun >/dev/null 2>&1; then
   echo "  [OK] bun present ($(bun --version))"
 elif [ "$AUTO_INSTALL" = "1" ] && [ -n "$ARCH_BUN" ]; then
-  echo "  [INSTALL] bun (official oven-sh/bun release, linux-${ARCH_BUN})"
+  echo "  [INSTALL] bun v${BUN_VERSION} (official oven-sh/bun release, linux-${ARCH_BUN})"
   BUN_ZIP="$TMP_DIR/bun.zip"
-  curl -fsSL "https://github.com/oven-sh/bun/releases/latest/download/bun-linux-${ARCH_BUN}.zip" -o "$BUN_ZIP"
+  curl -fsSL "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/bun-linux-${ARCH_BUN}.zip" -o "$BUN_ZIP"
+  verify_sha256 "$BUN_ZIP" "$BUN_SHA256" "bun-linux-${ARCH_BUN}.zip"
   unzip -qo "$BUN_ZIP" -d "$TMP_DIR/bun"
   install_bin "$TMP_DIR/bun/bun-linux-${ARCH_BUN}/bun" "$BIN_DIR/bun"
   echo "  [OK] bun installed ($("$BIN_DIR/bun" --version))"
@@ -97,22 +127,21 @@ else
   echo "  [WARN] bun missing (install manually from https://github.com/oven-sh/bun/releases)"
 fi
 
-# 1c. sing-box (required for VLESS/VMess/Trojan/SS UDP pool farming)
+# 1c. sing-box (pinned + SHA256 verified, required for VLESS/VMess/Trojan/SS UDP pool farming)
 if command -v sing-box >/dev/null 2>&1; then
   echo "  [OK] sing-box present ($(sing-box version | head -n1))"
 elif [ -x "$VPN_DIR/bin/sing-box" ]; then
   echo "  [OK] sing-box present ($VPN_DIR/bin/sing-box)"
 elif [ "$AUTO_INSTALL" = "1" ] && [ -n "$ARCH_SB" ]; then
-  echo "  [INSTALL] sing-box (official SagerNet/sing-box release, linux-${ARCH_SB})"
-  SB_VER="$(curl -fsSL "https://api.github.com/repos/SagerNet/sing-box/releases/latest" \
-    | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"].lstrip("v"))')"
+  echo "  [INSTALL] sing-box v${SING_BOX_VERSION} (official SagerNet/sing-box release, linux-${ARCH_SB})"
   SB_TGZ="$TMP_DIR/sing-box.tar.gz"
-  curl -fsSL "https://github.com/SagerNet/sing-box/releases/download/v${SB_VER}/sing-box-${SB_VER}-linux-${ARCH_SB}.tar.gz" -o "$SB_TGZ"
+  curl -fsSL "https://github.com/SagerNet/sing-box/releases/download/v${SING_BOX_VERSION}/sing-box-${SING_BOX_VERSION}-linux-${ARCH_SB}.tar.gz" -o "$SB_TGZ"
+  verify_sha256 "$SB_TGZ" "$SB_SHA256" "sing-box-${SING_BOX_VERSION}-linux-${ARCH_SB}.tar.gz"
   tar -xzf "$SB_TGZ" -C "$TMP_DIR"
   $SUDO mkdir -p "$VPN_DIR/bin"
-  install_bin "$TMP_DIR/sing-box-${SB_VER}-linux-${ARCH_SB}/sing-box" "$VPN_DIR/bin/sing-box"
+  install_bin "$TMP_DIR/sing-box-${SING_BOX_VERSION}-linux-${ARCH_SB}/sing-box" "$VPN_DIR/bin/sing-box"
   $SUDO ln -sf "$VPN_DIR/bin/sing-box" "$BIN_DIR/sing-box"
-  echo "  [OK] sing-box v${SB_VER} installed -> $BIN_DIR/sing-box"
+  echo "  [OK] sing-box v${SING_BOX_VERSION} installed -> $BIN_DIR/sing-box"
 else
   echo "  [WARN] sing-box missing (install manually from https://github.com/SagerNet/sing-box/releases)"
 fi

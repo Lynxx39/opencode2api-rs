@@ -72,6 +72,7 @@ Build from source on Linux: `cargo build --release` (or cross-compile `aarch64-u
 - `RegionError`: geo-blocked relay node; cooled and retried automatically.
 - `os error 24`: raise `LimitNOFILE=65535`.
 - Never commit `server_keys` or private proxy lists; keep both services on `127.0.0.1` unless protected by strong keys. `bun_tls_relay.js` only forwards to `https://opencode.ai/inference/` and `/zen/`.
+- **Untrusted public proxies:** nodes harvested by `scripts/harvest_v2ray.py` come from public subscription lists. Traffic to Cloudflare/`opencode.ai` remains TLS-encrypted end-to-end, but proxy operators can observe connection metadata/endpoints — do not route unrelated sensitive traffic through them.
 
 ## License & Credits
 

@@ -1,6 +1,6 @@
 [package]
 name = "opencode2api-rs"
-version = "0.1.0"
+version = "0.1.4"
 edition = "2021"
 description = "Low-memory Rust MVP rewrite of opencode2api (config, WARP registrar/pool, OpenAI-compatible gateway)"
 

@@ -151,7 +151,7 @@ impl EgressPool {
 
     pub fn next_client(&self) -> (Option<String>, &'static str, Client, Option<InFlightGuard>) {
         let (mode, proxy_url, inflight) = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
             inner.cooling.retain(|_, until| *until > now);
 
@@ -249,7 +249,7 @@ impl EgressPool {
             return (Some(url), mode, self.direct_client.clone(), inflight);
         }
 
-        if let Some(c) = self.inner.lock().unwrap().clients.get(&url).cloned() {
+        if let Some(c) = self.inner.lock().unwrap_or_else(|e| e.into_inner()).clients.get(&url).cloned() {
             return (Some(url), mode, c, inflight);
         }
 
@@ -266,7 +266,7 @@ impl EgressPool {
 
         match built {
             Some(client) => {
-                let mut inner = self.inner.lock().unwrap();
+                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 if inner.clients.len() >= MAX_CACHED_EGRESS_CLIENTS {
                     // Evict one entry lazily instead of wiping the whole cache.
                     if let Some(evict_key) = inner.clients.keys().next().cloned() {
@@ -281,14 +281,14 @@ impl EgressPool {
     }
 
     pub fn mark_success(&self, proxy_url: &str) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.fail_counts.remove(proxy_url);
         inner.healthy.insert(proxy_url.to_string());
     }
 
     pub fn mark_cooldown(&self, proxy_url: &str, is_429: bool) {
         let should_evict_warp = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let dur = if is_429 { COOLDOWN_429 } else { COOLDOWN_ERR };
             inner.cooling.insert(proxy_url.to_string(), Instant::now() + dur);
             inner.healthy.remove(proxy_url);
@@ -315,7 +315,7 @@ impl EgressPool {
     }
 
     pub fn counts(&self) -> (usize, usize) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         inner.cooling.retain(|_, until| *until > now);
         (inner.proxies.len(), inner.cooling.len())

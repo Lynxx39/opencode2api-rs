@@ -43,7 +43,7 @@ impl UdpLease {
     }
 
     fn cool(&self, dur: Duration) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let until = Instant::now() + dur;
         st.cooling
             .entry(self.addr.clone())
@@ -58,7 +58,7 @@ impl UdpLease {
 
 impl Drop for UdpLease {
     fn drop(&mut self) {
-        self.state.lock().unwrap().in_use.remove(&self.addr);
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).in_use.remove(&self.addr);
     }
 }
 
@@ -190,7 +190,7 @@ impl WarpPool {
             loop {
                 ticker.tick().await;
                 let (closed, pruned, need_refill) = {
-                    let mut inner = pool.inner.lock().unwrap();
+                    let mut inner = pool.inner.lock().unwrap_or_else(|e| e.into_inner());
                     if inner.closed {
                         (true, 0, false)
                     } else {
@@ -222,7 +222,7 @@ impl WarpPool {
             return Vec::new();
         };
         let mtime = meta.modified().ok();
-        let mut st = self.udp_state.lock().unwrap();
+        let mut st = self.udp_state.lock().unwrap_or_else(|e| e.into_inner());
         if st.loaded && st.mtime == mtime {
             return st.list.clone();
         }
@@ -258,7 +258,7 @@ impl WarpPool {
             return Ok(None);
         }
         let _ = self.load_udp_proxies();
-        let mut st = self.udp_state.lock().unwrap();
+        let mut st = self.udp_state.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         st.cooling.retain(|_, until| *until > now);
         let len = st.list.len();
@@ -293,7 +293,7 @@ impl WarpPool {
     /// Also schedules a single wakeup timer if refill is currently paused by backoff.
     pub fn spawn_refill(self: &Arc<Self>) {
         let (spawn_count, pause_wait) = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             Self::prune_cooling_locked(&mut inner);
             Self::prune_dead_locked(&mut inner);
             if inner.closed {
@@ -332,7 +332,7 @@ impl WarpPool {
             tokio::spawn(async move {
                 tokio::time::sleep(wait).await;
                 {
-                    let mut inner = pool.inner.lock().unwrap();
+                    let mut inner = pool.inner.lock().unwrap_or_else(|e| e.into_inner());
                     inner.wakeup_scheduled = false;
                 }
                 pool.spawn_refill();
@@ -354,7 +354,7 @@ impl WarpPool {
             Ok(lease) => lease,
             Err(wait) => {
                 let wake_wait = {
-                    let mut inner = self.inner.lock().unwrap();
+                    let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                     inner.refilling = inner.refilling.saturating_sub(1);
                     let until = Instant::now() + wait;
                     inner.refill_paused_until = Some(match inner.refill_paused_until {
@@ -373,7 +373,7 @@ impl WarpPool {
                     tokio::spawn(async move {
                         tokio::time::sleep(d).await;
                         {
-                            let mut inner = pool.inner.lock().unwrap();
+                            let mut inner = pool.inner.lock().unwrap_or_else(|e| e.into_inner());
                             inner.wakeup_scheduled = false;
                         }
                         pool.spawn_refill();
@@ -402,7 +402,7 @@ impl WarpPool {
                 if let Some(addr) = chosen {
                     let block = egress_block(addr);
                     let duplicate = {
-                        let inner = self.inner.lock().unwrap();
+                        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                         inner.reserved.contains(&block) || inner.cooling.contains_key(&block)
                     };
                     if !duplicate {
@@ -422,7 +422,7 @@ impl WarpPool {
         }
 
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.refilling = inner.refilling.saturating_sub(1);
             Self::prune_cooling_locked(&mut inner);
 
@@ -577,7 +577,7 @@ impl WarpPool {
     }
 
     pub fn ready_proxies(&self) -> Vec<String> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Self::prune_dead_locked(&mut inner);
         inner
             .active
@@ -587,7 +587,7 @@ impl WarpPool {
     }
 
     pub fn checkout_by_proxy(&self, proxy_url: &str) -> Option<InFlightGuard> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Self::prune_dead_locked(&mut inner);
         let entry = inner
             .active
@@ -599,7 +599,7 @@ impl WarpPool {
 
     pub fn cool_exit_by_proxy(self: &Arc<Self>, proxy_url: &str, is_429: bool) -> bool {
         let removed = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             Self::prune_draining_locked(&mut inner);
             if let Some(pos) = inner
                 .active
@@ -648,7 +648,7 @@ impl WarpPool {
             if is_429 {
                 let jitter_ms = 150 + (rand::random::<u64>() % 350);
                 let schedule = {
-                    let mut inner = self.inner.lock().unwrap();
+                    let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                     if inner.closed || inner.wakeup_scheduled {
                         false
                     } else {
@@ -661,7 +661,7 @@ impl WarpPool {
                     tokio::spawn(async move {
                         tokio::time::sleep(Duration::from_millis(jitter_ms)).await;
                         {
-                            let mut inner = pool.inner.lock().unwrap();
+                            let mut inner = pool.inner.lock().unwrap_or_else(|e| e.into_inner());
                             inner.wakeup_scheduled = false;
                         }
                         pool.spawn_refill();
@@ -677,7 +677,7 @@ impl WarpPool {
     #[allow(dead_code)]
     pub fn mark_cooldown(self: &Arc<Self>, block: &str) {
         let removed = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let mut had = false;
             if let Some(pos) = inner.active.iter().position(|e| e.block == block) {
                 let entry = inner.active.remove(pos);
@@ -699,7 +699,7 @@ impl WarpPool {
 
     #[allow(dead_code)]
     pub fn next_registration(&self) -> Option<(String, Registration)> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.active.is_empty() {
             return None;
         }
@@ -711,7 +711,7 @@ impl WarpPool {
 
     pub fn snapshot(&self) -> Snapshot {
         let udp_proxies_loaded = self.load_udp_proxies().len();
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Self::prune_cooling_locked(&mut inner);
         Self::prune_dead_locked(&mut inner);
         Snapshot {
@@ -736,7 +736,7 @@ impl WarpPool {
     }
 
     pub fn close(&self) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.closed = true;
         self.notify.notify_waiters();
     }
@@ -757,7 +757,7 @@ mod tests {
 
         // Manually insert one exit to test cooldown eviction.
         {
-            let mut inner = pool.inner.lock().unwrap();
+            let mut inner = pool.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.reserved.insert("2a09:bac5:1:2::/64".to_string());
             inner.active.push(ExitEntry {
                 block: "2a09:bac5:1:2::/64".to_string(),
