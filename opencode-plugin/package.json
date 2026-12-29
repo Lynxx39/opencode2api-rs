@@ -1,0 +1,8 @@
+{
+  "name": "opencode-plugin-opencode2api-rs",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./index.ts",
+  "description": "Lightweight OpenCode plugin for inspecting opencode2api-rs gateway health and models."
+}

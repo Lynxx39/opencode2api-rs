@@ -146,6 +146,10 @@ MemoryMax=256M
 Restart=always
 ```
 
+## OpenCode Plugin
+
+A zero-dependency OpenCode plugin is included in [`opencode-plugin/`](opencode-plugin/) (`opencode2api_status` and `opencode2api_models` tools, compatible with OpenCode 2.x and 1.x). Copy it to `~/.config/opencode/plugins/opencode2api-rs/` (or `%USERPROFILE%\.config\opencode\plugins\opencode2api-rs\` on Windows) and set `OPENCODE2API_URL` / `OPENCODE2API_KEY` if not using default `http://127.0.0.1:20129`.
+
 ## API Usage
 
 ```bash
