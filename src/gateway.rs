@@ -33,7 +33,7 @@ const V2_TOOL_ORDER: &[&str] = &[
     "skill", "subagent", "webfetch", "websearch", "write", "patch",
 ];
 const MAX_CACHED_EGRESS_CLIENTS: usize = 64;
-const COOLDOWN_429: Duration = Duration::from_secs(30 * 60);
+const COOLDOWN_429: Duration = Duration::from_secs(10 * 60);
 const COOLDOWN_ERR: Duration = Duration::from_secs(60);
 const WARP_EVICT_AFTER_CONSEC_ERRS: u32 = 3;
 
