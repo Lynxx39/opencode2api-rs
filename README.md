@@ -105,14 +105,17 @@ On Linux (`aarch64`), a standard `cargo build --release` works directly.
 
 `opencode2api-rs` comes with the full proxy-farming pipeline in [`scripts/`](scripts/) so new users can go from zero to a working WARP + SOCKS5 UDP pool:
 
-1. **`scripts/setup.sh`** — checks `python3`, `curl`, `tar`, `unzip`, `bun`, `sing-box`, and `opencode2api-rs`. **Skips anything already installed** and auto-installs missing dependencies from official packages/releases (verified via SHA256 for prebuilt `aarch64-musl`, with no `curl | sh`), scaffolds `/opt/opencode2api-vpn` & `/etc/opencode2api/config.rs.json` (auto-generates a random `server_keys` token if missing), and optionally runs the first proxy harvest (`RUN_FARM=1`). Set `AUTO_INSTALL=0` for check-only mode or `FORCE_BUILD=1` to build from source instead of downloading the prebuilt binary.
+1. **`scripts/setup.sh`** — checks `python3`, `curl`, `tar`, `unzip`, `bun`, `sing-box`, and `opencode2api-rs`. **Skips anything already installed** and auto-installs missing dependencies from official packages/releases (verified via SHA256 for prebuilt `aarch64-musl`, with no `curl | sh`), scaffolds `/opt/opencode2api-vpn` & `/etc/opencode2api/config.rs.json` (auto-generates a random `server_keys` token if missing), and runs the first proxy harvest automatically (`RUN_FARM=1` by default; pass `RUN_FARM=0` to skip). Set `AUTO_INSTALL=0` for check-only mode or `FORCE_BUILD=1` to build from source instead of downloading the prebuilt binary.
 2. **`scripts/harvest_v2ray.py`** — fetches public VLESS/VMess/Trojan/SS subscription lists into `configs/outbounds.json` (override sources anytime via `SUB_SOURCES_FILE`).
 3. **`scripts/refresh_vless_pool.py`** — validates candidates in batches (`sing-box check` with binary-split), filters non-global IPs (anti-SSRF), probes real SOCKS5 `UDP ASSOCIATE` + DNS (`1.1.1.1:53` with `txid`/`QR=1` check), prioritizes unique server IPs for `/64` diversity, and atomically swaps `vless_pool.json`, `vless_proxies.txt`, and `udp_proxies.txt`.
 4. **`scripts/rescan_udp_proxies.py`** — fast zero-downtime UDP+DNS rescan sorted by RTT (`opencode2api-rs` hot-reloads `udp_proxies.txt` by `mtime` with no restart).
 
 ```bash
-# One-command setup + first proxy harvest (requires python3, bun, sing-box)
-RUN_FARM=1 bash scripts/setup.sh
+# One-command setup + auto-install deps + first proxy harvest
+bash scripts/setup.sh
+
+# Optional: skip initial proxy harvest
+RUN_FARM=0 bash scripts/setup.sh
 
 # Or run each step manually:
 OPENCODE2API_VPN_DIR=/opt/opencode2api-vpn python3 scripts/harvest_v2ray.py fetch

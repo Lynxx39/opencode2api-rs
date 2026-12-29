@@ -12,7 +12,7 @@ CFG_DIR="${OPENCODE2API_CFG_DIR:-/etc/opencode2api}"
 BIN_DIR="${OPENCODE2API_BIN_DIR:-/usr/local/bin}"
 AUTO_INSTALL="${AUTO_INSTALL:-1}"
 FORCE_BUILD="${FORCE_BUILD:-0}"
-RUN_FARM="${RUN_FARM:-0}"
+RUN_FARM="${RUN_FARM:-1}"
 
 SUDO=""
 if [ "${EUID:-$(id -u)}" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
@@ -193,7 +193,7 @@ if [ "$RUN_FARM" = "1" ]; then
   OPENCODE2API_VPN_DIR="$VPN_DIR" PROXY_FILE="$CFG_DIR/vless_proxies.txt" UDP_FILE="$CFG_DIR/udp_proxies.txt" \
     python3 "$VPN_DIR/refresh_vless_pool.py" --no-fetch
 else
-  echo "  [SKIP] Run with RUN_FARM=1 bash scripts/setup.sh to harvest & verify proxies now."
+  echo "  [SKIP] RUN_FARM=0 set; skipping initial proxy harvest."
 fi
 
 echo "=== [4/4] Done — next steps ==="
