@@ -13,7 +13,7 @@ use tracing::{info, warn};
 
 const EGRESS_COOLDOWN: Duration = Duration::from_secs(10 * 60);
 const DRAIN_HARD_CAP: Duration = Duration::from_secs(120);
-const UDP_FAIL_COOLDOWN: Duration = Duration::from_secs(2 * 60);
+const UDP_FAIL_COOLDOWN: Duration = Duration::from_secs(10 * 60);
 const UDP_DUP_COOLDOWN: Duration = Duration::from_secs(3 * 60);
 const UDP_429_COOLDOWN: Duration = Duration::from_secs(3 * 60);
 const REFILL_DUP_BACKOFF_THRESHOLD: usize = 12;

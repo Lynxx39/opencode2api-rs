@@ -161,6 +161,7 @@ def main():
     ap.add_argument("--output", default=UDP_FILE)
     ap.add_argument("--workers", type=int, default=32)
     ap.add_argument("--timeout", type=float, default=2.5)
+    ap.add_argument("--max-rtt-ms", type=int, default=800, help="Drop UDP proxies slower than this RTT (0 disables)")
     ap.add_argument("--min-safe", type=int, default=200)
     args = ap.parse_args()
 
@@ -209,7 +210,11 @@ def main():
 
         seen = set()
         ordered = []
-        for _rtt, line in hits:
+        dropped_slow = 0
+        for rtt_ms, line in hits:
+            if args.max_rtt_ms > 0 and rtt_ms > args.max_rtt_ms:
+                dropped_slow += 1
+                continue
             norm = line.replace("socks5h://", "socks5://")
             if norm not in seen:
                 seen.add(norm)
@@ -218,7 +223,7 @@ def main():
         floor = max(args.min_safe, int(old_count * 0.4)) if old_count > 0 else args.min_safe
         print(
             f"UDP+DNS scan complete: {len(ordered)}/{len(lines)} alive in {dt:.1f}s "
-            f"(old={old_count}, floor={floor})",
+            f"(dropped_slow={dropped_slow}, max_rtt_ms={args.max_rtt_ms}, old={old_count}, floor={floor})",
             flush=True,
         )
         if len(ordered) < floor:
