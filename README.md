@@ -101,17 +101,34 @@ cargo build --release --target aarch64-unknown-linux-musl
 
 On Linux (`aarch64`), a standard `cargo build --release` works directly.
 
-### 4. Optional Proxy Pool Automation (`scripts/`)
+### 4. Plug-and-Play Proxy Farming (`scripts/`)
 
-`opencode2api-rs` automatically registers and rotates Cloudflare WARP exits from the proxy files you point it to. Two companion helper scripts are included in [`scripts/`](scripts/) for maintaining healthy SOCKS5 `UDP ASSOCIATE` lists:
+`opencode2api-rs` comes with the full proxy-farming pipeline in [`scripts/`](scripts/) so new users can go from zero to a working WARP + SOCKS5 UDP pool:
 
-- **[`scripts/rescan_udp_proxies.py`](scripts/rescan_udp_proxies.py):** Zero-downtime SOCKS5 `UDP ASSOCIATE` + DNS (`1.1.1.1:53` with `txid`/`QR=1` verification) scanner. Sorts survivors by RTT and atomically replaces `udp_proxies.txt` (`opencode2api-rs` hot-reloads it by `mtime` with no restart).
-  ```bash
-  python3 scripts/rescan_udp_proxies.py \
-    --input /etc/opencode2api/vless_proxies.txt \
-    --output /etc/opencode2api/udp_proxies.txt
-  ```
-- **[`scripts/refresh_vless_pool.py`](scripts/refresh_vless_pool.py):** Fail-safe `sing-box` pool builder that validates candidates in batches (`sing-box check` with binary-split), filters non-global IPs (anti-SSRF), probes real UDP+DNS support, prefers unique server IPs for `/64` diversity, and atomically swaps `vless_pool.json`, `vless_proxies.txt`, and `udp_proxies.txt`. Requires `sing-box` and an input `configs/outbounds.json` (or your own `harvest_v2ray.py` fetcher). Paths are configurable via env vars (`OPENCODE2API_VPN_DIR`, `SING_BOX_BIN`, `PROXY_FILE`, `UDP_FILE`, `VLESS_POOL_SERVICE`, `LAN_BIND_IP`).
+1. **`scripts/setup.sh`** — checks prerequisites (`python3`, `bun`, `sing-box`), scaffolds `/opt/opencode2api-vpn` & `/etc/opencode2api/config.rs.json` (auto-generates a random `server_keys` token if missing), and optionally runs the first harvest (`RUN_FARM=1`).
+2. **`scripts/harvest_v2ray.py`** — fetches public VLESS/VMess/Trojan/SS subscription lists into `configs/outbounds.json` (override sources anytime via `SUB_SOURCES_FILE`).
+3. **`scripts/refresh_vless_pool.py`** — validates candidates in batches (`sing-box check` with binary-split), filters non-global IPs (anti-SSRF), probes real SOCKS5 `UDP ASSOCIATE` + DNS (`1.1.1.1:53` with `txid`/`QR=1` check), prioritizes unique server IPs for `/64` diversity, and atomically swaps `vless_pool.json`, `vless_proxies.txt`, and `udp_proxies.txt`.
+4. **`scripts/rescan_udp_proxies.py`** — fast zero-downtime UDP+DNS rescan sorted by RTT (`opencode2api-rs` hot-reloads `udp_proxies.txt` by `mtime` with no restart).
+
+```bash
+# One-command setup + first proxy harvest (requires python3, bun, sing-box)
+RUN_FARM=1 bash scripts/setup.sh
+
+# Or run each step manually:
+OPENCODE2API_VPN_DIR=/opt/opencode2api-vpn python3 scripts/harvest_v2ray.py fetch
+OPENCODE2API_VPN_DIR=/opt/opencode2api-vpn python3 scripts/refresh_vless_pool.py --no-fetch
+python3 scripts/rescan_udp_proxies.py \
+  --input /etc/opencode2api/vless_proxies.txt \
+  --output /etc/opencode2api/udp_proxies.txt
+```
+
+> Tip: On Linux, reserve the `sing-box` listener port range so kernel ephemeral ports never collide with it:
+> ```bash
+> echo -e "net.ipv4.ip_local_port_range = 21000 65535\nnet.ipv4.ip_local_reserved_ports = 10811-20250" | sudo tee /etc/sysctl.d/99-opencode2api-ports.conf
+> sudo sysctl --system
+> ```
+
+All script paths are configurable via env vars (`OPENCODE2API_VPN_DIR`, `SING_BOX_BIN`, `PROXY_FILE`, `UDP_FILE`, `VLESS_POOL_SERVICE`, `LAN_BIND_IP`, `SUB_SOURCES_FILE`).
 
 ### 5. systemd Notes
 
