@@ -37,13 +37,13 @@ Measured live on the same **Armbian Debian 12 STB** (`aarch64`, 4x Cortex-A53, 1
 | Metric | Previous Go build (`opencode2api`, `PID 1850`) | `opencode2api-rs` (this repo) |
 | :--- | :--- | :--- |
 | **Runtime** | Go 1.24+ (GC runtime, `GOMEMLIMIT=420MiB`) | Rust (`musl` static, no GC, LTO + stripped) |
-| **Binary size** | Standalone Go binary + embedded WebUI | **`2.9 MB`** (`2,945,664` B) + `bun_tls_relay.js` (`2.8 KB`) |
+| **Binary size** | **`13 MB`** (`/usr/local/bin/opencode2api` + embedded WebUI) | **`2.9 MB`** (`2,945,664` B) + `bun_tls_relay.js` (`2.8 KB`) |
 | **Embedded WebUI** | Yes | No (headless API gateway + `/healthz`) |
 | **In-memory log/metrics buffers** | Up to 10,000 requests / 20,000 logs in RAM | None (logs stream to stdout/journald) |
 | **Max request body** | 32 MiB | 16 MiB (with bounded 256 KiB/conn tunnel backpressure) |
-| **Measured RAM (startup, 0 tunnels)** | — | **`~6.1 MB`** (`MemoryCurrent=6,406,144` B) |
+| **Measured RAM (startup / early)** | **`~129 MB` RSS** (early startup, `88.9%` CPU) | **`~6.1 MB`** (0 tunnels, `MemoryCurrent=6,406,144` B) |
 | **Measured RAM (under load)** | **`~367 MB` RSS** (`131%` CPU, STB avail `460 MiB`) | **`~133 MB`** (**507/512** active WARP tunnels, 6 req / 5 uploads) |
-| **Companion `bun-tls-relay` RAM** | N/A | **`~54 MB`** (`MemoryCurrent=56,836,096` B, `TasksCurrent=6`) |
+| **Companion `bun-tls-relay` RAM** | Not used (single process) | **`~54 MB`** (`MemoryCurrent=56,836,096` B, `TasksCurrent=6`) |
 | **Combined total** | **`~367 MB`** | **`~187 MB`** (STB avail **`~721–737 MiB`**) |
 
 > On the same 1.8 GiB STB, switching from the Go build (`~367 MB` RSS) to `opencode2api-rs` (`~133 MB` at 507/512 tunnels, or `~187 MB` combined with the loopback Bun TLS relay) cut RAM usage roughly in half and left ~260 MiB more free memory for other services.
