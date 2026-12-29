@@ -1,5 +1,6 @@
 mod config;
 mod gateway;
+mod metrics;
 mod models;
 mod toolshape;
 mod warp;
@@ -173,6 +174,7 @@ async fn main() {
     let max_uploads = cfg.performance.max_concurrent_uploads.clamp(1, 64);
     let state = Arc::new(AppState {
         egress: gateway::EgressPool::new(&cfg, client.clone(), warp_pool.clone()),
+        metrics: metrics::Metrics::new(),
         req_sem: Arc::new(tokio::sync::Semaphore::new(max_reqs)),
         upload_sem: Arc::new(tokio::sync::Semaphore::new(max_uploads)),
         max_concurrent_requests: max_reqs,

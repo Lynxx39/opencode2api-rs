@@ -398,6 +398,7 @@ fn is_safe_proxy_entry(s: &str) -> bool {
 pub struct AppState {
     pub cfg: Config,
     pub egress: EgressPool,
+    pub metrics: crate::metrics::Metrics,
     pub catalog: Arc<ModelCatalog>,
     pub warp_pool: Option<Arc<WarpPool>>,
     pub req_sem: Arc<tokio::sync::Semaphore>,
@@ -435,6 +436,7 @@ struct HealthResponse {
     egress_proxies_loaded: usize,
     egress_proxies_cooling: usize,
     warp: Option<HealthWarp>,
+    metrics: crate::metrics::MetricsSnapshot,
     proxy_configured: bool,
 }
 
@@ -520,6 +522,7 @@ async fn handle_health(State(state): State<Arc<AppState>>) -> Json<HealthRespons
         egress_proxies_loaded,
         egress_proxies_cooling,
         warp,
+        metrics: state.metrics.snapshot(),
         proxy_configured: egress_proxies_loaded > 0 || !state.cfg.proxies.is_empty(),
     })
 }
@@ -812,6 +815,69 @@ fn synthesize_fallback_title(payload: &Value, lane: Lane) -> String {
         out = out.chars().take(40).collect::<String>().trim_end().to_string();
     }
     out
+}
+
+/// Reads up to `max_bytes` from an SSE prelude buffer check: returns
+/// `PreludeStatus::Ready` once a line beginning with `data:` is seen (terminated by `\n`),
+/// `PreludeStatus::TooLarge` if exceeded without `data:`, or `PreludeStatus::NeedMore`.
+const SSE_PRELUDE_MAX_BYTES: usize = 1024 * 1024;
+const RETRY_BODY_DRAIN_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+enum PreludeStatus {
+    Ready,
+    NeedMore,
+    TooLarge,
+}
+
+fn check_sse_prelude(buf: &[u8], max_bytes: usize) -> PreludeStatus {
+    let mut start = 0usize;
+    for (i, &b) in buf.iter().enumerate() {
+        if b == b'\n' {
+            let line = buf[start..i].strip_suffix(b"\r").unwrap_or(&buf[start..i]);
+            if line.starts_with(b"data:") {
+                return PreludeStatus::Ready;
+            }
+            start = i + 1;
+        }
+    }
+    if buf.len() > max_bytes {
+        PreludeStatus::TooLarge
+    } else {
+        PreludeStatus::NeedMore
+    }
+}
+
+async fn drain_retry_body(resp: reqwest::Response, max_bytes: usize) -> Bytes {
+    let mut out = Vec::with_capacity(4096);
+    let mut stream = resp.bytes_stream();
+    while let Ok(Some(Ok(chunk))) =
+        tokio::time::timeout(Duration::from_secs(2), stream.next()).await
+    {
+        let rem = max_bytes.saturating_sub(out.len());
+        if rem == 0 {
+            break;
+        }
+        let take = chunk.len().min(rem);
+        out.extend_from_slice(&chunk[..take]);
+        if out.len() >= max_bytes {
+            break;
+        }
+    }
+    Bytes::from(out)
+}
+
+fn rewrite_response_model(body: &[u8], requested_model: &str) -> Option<Bytes> {
+    if requested_model.is_empty() {
+        return None;
+    }
+    let mut val = serde_json::from_slice::<Value>(body).ok()?;
+    let cur = val.get("model").and_then(Value::as_str)?;
+    if cur == requested_model {
+        return None;
+    }
+    val["model"] = Value::String(requested_model.to_string());
+    serde_json::to_vec(&val).ok().map(Bytes::from)
 }
 
 fn is_deterministic_client_response(status: StatusCode, err_text: &str) -> bool {
@@ -1262,6 +1328,7 @@ async fn handle_inference(
     });
 
     for attempt in 1..=max_attempts {
+        state.metrics.inc_attempt();
         let rem_deadline = total_deadline.saturating_sub(started.elapsed());
         if rem_deadline.is_zero() {
             last_err = "request retry deadline exceeded".to_string();
@@ -1406,13 +1473,24 @@ async fn handle_inference(
 
                 let mut raw_stream = resp.bytes_stream();
                 let first_deadline = Instant::now() + first_event_timeout;
+                let mut prelude = Vec::with_capacity(4096);
                 let first_chunk = loop {
                     let rem = first_deadline.saturating_duration_since(Instant::now());
                     if rem.is_zero() {
                         break Err("first-event timeout");
                     }
                     match tokio::time::timeout(rem, raw_stream.next()).await {
-                        Ok(Some(Ok(b))) if !b.is_empty() => break Ok(b),
+                        Ok(Some(Ok(b))) if !b.is_empty() => {
+                            prelude.extend_from_slice(&b);
+                            match check_sse_prelude(&prelude, SSE_PRELUDE_MAX_BYTES) {
+                                PreludeStatus::Ready => break Ok(Bytes::from(std::mem::take(&mut prelude))),
+                                PreludeStatus::NeedMore => continue,
+                                PreludeStatus::TooLarge => {
+                                    last_err = "upstream SSE prelude exceeded 1 MiB without data event".to_string();
+                                    break Err("prelude overflow");
+                                }
+                            }
+                        }
                         Ok(Some(Ok(_))) => continue,
                         Ok(Some(Err(e))) => {
                             last_err = format!("upstream stream error before first event: {e}");
@@ -1435,8 +1513,12 @@ async fn handle_inference(
                 let first_bytes = match first_chunk {
                     Ok(b) => b,
                     Err(reason) => {
-                        if let Some(ref p) = proxy_label {
-                            state.egress.mark_cooldown(p, false);
+                        state.metrics.inc_prelude_rotation(&model);
+                        // Slow thinking (first-event timeout) does not mean the tunnel is dead.
+                        if reason != "first-event timeout" {
+                            if let Some(ref p) = proxy_label {
+                                state.egress.mark_cooldown(p, false);
+                            }
                         }
                         last_status = StatusCode::GATEWAY_TIMEOUT;
                         warn!(
@@ -1454,6 +1536,7 @@ async fn handle_inference(
                 if let Some(ref p) = proxy_label {
                     state.egress.mark_success(p);
                 }
+                state.metrics.inc_routed_200(&model);
                 let elapsed_ms = started.elapsed().as_millis();
                 info!(
                     status = status.as_u16(),
@@ -1539,6 +1622,7 @@ async fn handle_inference(
             if let Some(ref p) = proxy_label {
                 state.egress.mark_success(p);
             }
+            state.metrics.inc_routed_200(&model);
             let elapsed_ms = started.elapsed().as_millis();
             info!(
                 status = status.as_u16(),
@@ -1568,10 +1652,11 @@ async fn handle_inference(
                         let collapsed = collapse_chat_sse(&txt, &model);
                         (status, Json(collapsed)).into_response()
                     } else {
+                        let final_bytes = rewrite_response_model(&b, &model).unwrap_or(b);
                         Response::builder()
                             .status(status)
                             .header(header::CONTENT_TYPE, "application/json")
-                            .body(Body::from(Bytes::from(b)))
+                            .body(Body::from(final_bytes))
                             .unwrap_or_else(|e| {
                                 error_response(
                                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -1595,10 +1680,20 @@ async fn handle_inference(
         }
 
         last_status = status;
-        let err_bytes = resp.bytes().await.unwrap_or_default();
+        let err_bytes = drain_retry_body(resp, RETRY_BODY_DRAIN_BYTES).await;
         let err_text = String::from_utf8_lossy(&err_bytes);
-        let snippet: String = err_text.chars().take(300).collect();
+        let safe_err = crate::metrics::redact_secrets(&err_text);
+        let snippet: String = safe_err.chars().take(300).collect();
         last_err = format!("upstream HTTP {}: {}", status.as_u16(), snippet);
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            state.metrics.inc_retry_429(&model);
+        } else if status == StatusCode::FORBIDDEN {
+            state.metrics.inc_retry_403(&model);
+        } else if status.is_server_error() {
+            state.metrics.inc_retry_5xx(&model);
+        } else if status == StatusCode::BAD_REQUEST || status == StatusCode::UNPROCESSABLE_ENTITY {
+            state.metrics.inc_err_400(&model);
+        }
 
         if attempt_used_gzip
             && !gzip_disabled
@@ -1817,5 +1912,26 @@ mod tests {
             "blocked due to abusive traffic"
         ));
         assert!(!is_network_abuse_block(StatusCode::FORBIDDEN, "RegionError"));
+    }
+
+    #[test]
+    fn sse_prelude_checks_data_heartbeat_and_cap() {
+        assert_eq!(check_sse_prelude(b": keepalive\n\n", 1024), PreludeStatus::NeedMore);
+        assert_eq!(
+            check_sse_prelude(b": keepalive\r\ndata: {\"ok\":true}\r\n\r\n", 1024),
+            PreludeStatus::Ready
+        );
+        assert_eq!(check_sse_prelude(b"data: partial", 1024), PreludeStatus::NeedMore);
+        let huge = vec![b'x'; 2048];
+        assert_eq!(check_sse_prelude(&huge, 1024), PreludeStatus::TooLarge);
+    }
+
+    #[test]
+    fn rewrite_response_model_only_changes_mismatch() {
+        let body = br#"{"id":"1","model":"upstream-real","choices":[]}"#;
+        let out = rewrite_response_model(body, "alias-model").unwrap();
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["model"], "alias-model");
+        assert!(rewrite_response_model(body, "upstream-real").is_none());
     }
 }
