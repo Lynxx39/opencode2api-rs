@@ -30,6 +30,24 @@ opencode2api-rs (127.0.0.1:20129)
 https://opencode.ai/inference/...
 ```
 
+## Memory & Footprint Comparison
+
+Measured live on an **Armbian Debian 12 STB** (`aarch64`, 4x Cortex-A53, 1.8 GiB RAM). Upstream Go RAM is **not** fabricated here because we have not benchmarked the Go binary side-by-side on this exact STB workload.
+
+| Metric | Upstream Go (`jasonxu114514/opencode2api`) | `opencode2api-rs` (this repo) |
+| :--- | :--- | :--- |
+| **Runtime** | Go 1.24+ (GC runtime) | Rust (`musl` static, no GC, LTO + stripped) |
+| **Binary size** | Standalone Go binary + embedded WebUI | **`2.9 MB`** (`2,945,664` B) + `bun_tls_relay.js` (`2.8 KB`) |
+| **Embedded WebUI** | Yes | No (headless API gateway + `/healthz`) |
+| **In-memory log/metrics buffers** | Up to 10,000 requests / 20,000 logs in RAM | None (logs stream to stdout/journald) |
+| **Max request body** | 32 MiB | 16 MiB (with bounded 256 KiB/conn tunnel backpressure) |
+| **Measured RAM (startup, 0 tunnels)** | *Not benchmarked on this STB* | **`~6.1 MB`** (`MemoryCurrent=6,406,144` B) |
+| **Measured RAM (507/512 active WARP tunnels, 6 active req / 5 uploads)** | *Not benchmarked on this STB* | **`~133 MB`** (`MemoryCurrent=139,190,272` B, `TasksCurrent=6`) |
+| **Companion `bun-tls-relay` RAM** | N/A | **`~54 MB`** (`MemoryCurrent=56,836,096` B, `TasksCurrent=6`) |
+| **Combined total under 507 tunnels** | *Not benchmarked on this STB* | **`~187 MB`** (~10% of 1.8 GiB STB RAM) |
+
+> Why Rust here? On a 1.8 GiB ARM64 box running 500+ concurrent WireGuard/smoltcp userspace tunnels alongside other services, removing the GC runtime, embedded WebUI, and 10K/20K in-memory log buffers keeps the gateway predictable and bounded (`MemoryMax=450M` for `opencode2api-rs`, `MemoryMax=320M` for `bun-tls-relay`).
+
 ## Quick Start
 
 ### 1. Configuration
