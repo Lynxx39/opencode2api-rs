@@ -197,15 +197,30 @@ else
 fi
 
 echo "=== [4/4] Done — next steps ==="
+ACTIVE_KEY="$(python3 -c 'import json; c=json.load(open("'"$CFG_DIR"'/config.rs.json")); print((c.get("server_keys") or ["<YOUR_SERVER_KEY>"])[0])' 2>/dev/null || echo '<YOUR_SERVER_KEY>')"
 cat <<EOF
 1. Start the loopback Bun TLS relay:
      bun $REPO_DIR/bun_tls_relay.js
 2. Start opencode2api-rs:
      opencode2api-rs --config $CFG_DIR/config.rs.json
-3. Recommended Linux sysctl (prevent ephemeral port collisions with sing-box 10811-20250):
+3. Add this provider to OpenCode (~/.config/opencode/opencode.jsonc) — no 9Router needed:
+     {
+       "provider": {
+         "opencode2api-rs": {
+           "name": "opencode2api-rs",
+           "dynamic": true,
+           "options": {
+             "baseURL": "http://127.0.0.1:20129/v1",
+             "apiKey": "$ACTIVE_KEY"
+           }
+         }
+       }
+     }
+   (Or copy $REPO_DIR/opencode-plugin/ into ~/.config/opencode/plugins/opencode2api-rs/ with OPENCODE2API_KEY=$ACTIVE_KEY)
+4. Recommended Linux sysctl (prevent ephemeral port collisions with sing-box 10811-20250):
      echo -e "net.ipv4.ip_local_port_range = 21000 65535\nnet.ipv4.ip_local_reserved_ports = 10811-20250" | sudo tee /etc/sysctl.d/99-opencode2api-ports.conf
      sudo sysctl --system
-4. Optional auto-refresh timers:
+5. Optional auto-refresh timers:
      - Every 2h (zero-restart UDP rescan): python3 $VPN_DIR/rescan_udp_proxies.py --input $CFG_DIR/vless_proxies.txt --output $CFG_DIR/udp_proxies.txt
      - Every 6h (full proxy refresh):      OPENCODE2API_VPN_DIR=$VPN_DIR python3 $VPN_DIR/refresh_vless_pool.py
 EOF

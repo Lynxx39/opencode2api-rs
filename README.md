@@ -162,6 +162,7 @@ A zero-dependency OpenCode plugin (compatible with OpenCode 2.x and 1.x) is incl
 
 - **`opencode2api_status`** — queries `GET <url>/healthz` (status, uptime, active/cooling WARP exits, egress proxy counts, active requests/uploads).
 - **`opencode2api_models`** — lists available models from `GET <url>/v1/models` (uses `OPENCODE2API_KEY` if set).
+- **Auto provider registration (OpenCode 2.x):** if `ctx.config.transform` is available, automatically registers the `opencode2api-rs` dynamic provider (`baseURL: <url>/v1`) without overwriting any existing entry in `opencode.jsonc`.
 
 Install (no background loops or startup network calls):
 

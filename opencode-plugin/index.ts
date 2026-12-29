@@ -103,6 +103,28 @@ const Opencode2ApiPlugin = {
 
   // OpenCode 2.x entrypoint
   async setup(ctx: any) {
+    // Auto-register the custom provider in-memory if OpenCode exposes config.transform
+    // and the user has not already defined an "opencode2api-rs" provider.
+    if (typeof ctx?.config?.transform === "function") {
+      const baseUrl = getBaseUrl()
+      const apiKey = (process.env.OPENCODE2API_KEY || "").trim()
+      await ctx.config.transform((config: any) => {
+        if (!config || typeof config !== "object") return
+        config.provider = config.provider || {}
+        if (!config.provider["opencode2api-rs"]) {
+          const options: Record<string, any> = {
+            baseURL: `${baseUrl}/v1`,
+          }
+          if (apiKey) options.apiKey = apiKey
+          config.provider["opencode2api-rs"] = {
+            name: "opencode2api-rs",
+            dynamic: true,
+            options,
+          }
+        }
+      })
+    }
+
     const tools = buildTools()
     if (typeof ctx?.tool?.register === "function") {
       for (const [name, def] of Object.entries(tools)) {
