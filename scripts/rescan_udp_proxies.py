@@ -161,7 +161,7 @@ def main():
     ap.add_argument("--output", default=UDP_FILE)
     ap.add_argument("--workers", type=int, default=32)
     ap.add_argument("--timeout", type=float, default=2.5)
-    ap.add_argument("--max-rtt-ms", type=int, default=800, help="Drop UDP proxies slower than this RTT (0 disables)")
+    ap.add_argument("--max-rtt-ms", type=int, default=1200, help="Drop UDP proxies slower than this RTT (0 disables)")
     ap.add_argument("--min-safe", type=int, default=200)
     args = ap.parse_args()
 

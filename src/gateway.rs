@@ -170,25 +170,52 @@ impl EgressPool {
                     inner.healthy.retain(|u| live.contains(u.as_str()));
                 }
                 let mut picked = None;
-                // Pass 1: prefer non-cooling exits that previously completed a stream successfully.
+                // Pass 1: prefer idle, non-cooling exits that previously succeeded.
+                // Never herd concurrent workers onto the same single healthy IP.
                 for offset in 0..len {
                     let idx = (inner.next_idx + offset) % len;
                     let url = &warp_ready[idx];
                     if !inner.cooling.contains_key(url) && inner.healthy.contains(url) {
-                        if let Some(guard) = self.warp_pool.as_ref().and_then(|p| p.checkout_by_proxy(url)) {
+                        if let Some(guard) = self
+                            .warp_pool
+                            .as_ref()
+                            .and_then(|p| p.checkout_by_proxy_max(url, 1))
+                        {
                             picked = Some((url.clone(), guard));
                             inner.next_idx = (idx + 1) % len;
                             break;
                         }
                     }
                 }
-                // Pass 2: any non-cooling WARP exit (allows newly registered exits to prove themselves).
+                // Pass 2: any idle, non-cooling WARP exit (spreads load across all 500 IPs).
                 if picked.is_none() {
                     for offset in 0..len {
                         let idx = (inner.next_idx + offset) % len;
                         let url = &warp_ready[idx];
                         if !inner.cooling.contains_key(url) {
-                            if let Some(guard) = self.warp_pool.as_ref().and_then(|p| p.checkout_by_proxy(url)) {
+                            if let Some(guard) = self
+                                .warp_pool
+                                .as_ref()
+                                .and_then(|p| p.checkout_by_proxy_max(url, 1))
+                            {
+                                picked = Some((url.clone(), guard));
+                                inner.next_idx = (idx + 1) % len;
+                                break;
+                            }
+                        }
+                    }
+                }
+                // Pass 3: allow sharing only when every non-cooling exit is already busy.
+                if picked.is_none() {
+                    for offset in 0..len {
+                        let idx = (inner.next_idx + offset) % len;
+                        let url = &warp_ready[idx];
+                        if !inner.cooling.contains_key(url) {
+                            if let Some(guard) = self
+                                .warp_pool
+                                .as_ref()
+                                .and_then(|p| p.checkout_by_proxy(url))
+                            {
                                 picked = Some((url.clone(), guard));
                                 inner.next_idx = (idx + 1) % len;
                                 break;
@@ -968,7 +995,7 @@ async fn handle_inference(
     } else {
         state.cfg.retry.max_attempts.max(1)
     };
-    let target_header_secs = if payload_len >= 256 * 1024 { 45 } else { 25 };
+    let target_header_secs = if payload_len >= 256 * 1024 { 25 } else { 18 };
     let header_timeout = Duration::from_secs(
         state
             .cfg

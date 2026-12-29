@@ -587,12 +587,23 @@ impl WarpPool {
     }
 
     pub fn checkout_by_proxy(&self, proxy_url: &str) -> Option<InFlightGuard> {
+        self.checkout_by_proxy_max(proxy_url, usize::MAX)
+    }
+
+    pub fn checkout_by_proxy_max(
+        &self,
+        proxy_url: &str,
+        max_in_flight: usize,
+    ) -> Option<InFlightGuard> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Self::prune_dead_locked(&mut inner);
         let entry = inner
             .active
             .iter()
             .find(|e| e.proxy_url.as_deref() == Some(proxy_url))?;
+        if entry.in_flight.load(Ordering::Acquire) >= max_in_flight {
+            return None;
+        }
         entry.in_flight.fetch_add(1, Ordering::AcqRel);
         Some(InFlightGuard(Arc::clone(&entry.in_flight)))
     }
