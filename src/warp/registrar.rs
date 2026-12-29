@@ -51,6 +51,53 @@ struct ProxyState {
     list: Vec<String>,
     idx: usize,
     clients: HashMap<String, Client>,
+    cooling: HashMap<String, Instant>,
+}
+
+const REG_PROXY_ERR_COOLDOWN: Duration = Duration::from_secs(120);
+const REG_PROXY_429_COOLDOWN: Duration = Duration::from_secs(300);
+
+fn select_registration_proxies(
+    proxies: &[String],
+    start: usize,
+    cooling: &HashMap<String, Instant>,
+    now: Instant,
+    max_attempts: usize,
+) -> (Vec<String>, bool) {
+    let mut picked = Vec::with_capacity(max_attempts.min(proxies.len()));
+    for i in 0..proxies.len() {
+        if picked.len() >= max_attempts {
+            break;
+        }
+        let addr = &proxies[(start + i) % proxies.len()];
+        if cooling.get(addr).is_some_and(|&until| until > now) {
+            continue;
+        }
+        picked.push(addr.clone());
+    }
+    if !picked.is_empty() || proxies.is_empty() {
+        return (picked, false);
+    }
+    // All proxies are cooling: fall back cleanly so workers never deadlock.
+    for i in 0..max_attempts.min(proxies.len()) {
+        picked.push(proxies[(start + i) % proxies.len()].clone());
+    }
+    (picked, true)
+}
+
+fn format_send_error(e: &reqwest::Error) -> String {
+    let kind = if e.is_timeout() {
+        "timeout"
+    } else if e.is_connect() {
+        "connect"
+    } else if e.is_status() {
+        "status"
+    } else if e.is_request() {
+        "request"
+    } else {
+        "send"
+    };
+    format!("({kind}) {e}")
 }
 
 pub struct Registrar {
@@ -155,18 +202,26 @@ impl Registrar {
             return self.register_once(&self.direct_client, false).await;
         }
 
-        let start = {
+        let (selected, cleared_all) = {
             let mut st = self.proxy_state.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            st.cooling.retain(|_, until| *until > now);
             let s = st.idx % proxies.len();
             st.idx = (st.idx + 16) % proxies.len();
-            s
+            let (picked, all_cooling) =
+                select_registration_proxies(&proxies, s, &st.cooling, now, 16.min(proxies.len()));
+            if all_cooling {
+                st.cooling.clear();
+            }
+            (picked, all_cooling)
         };
-        let attempts = 16.min(proxies.len());
+        if cleared_all {
+            tracing::warn!(count = proxies.len(), "all registration proxies cooling; resetting cooldown map");
+        }
         let mut last_err: Option<RegisterError> = None;
         let mut saw_429 = false;
 
-        for i in 0..attempts {
-            let proxy_addr = &proxies[(start + i) % proxies.len()];
+        for proxy_addr in &selected {
             let client = match self.proxy_client(proxy_addr) {
                 Ok(c) => c,
                 Err(e) => {
@@ -177,9 +232,17 @@ impl Registrar {
             match self.register_once(&client, true).await {
                 Ok(reg) => return Ok(reg),
                 Err(err) => {
-                    if err.to_string().contains("429") {
+                    let is_429 = err.to_string().contains("429");
+                    if is_429 {
                         saw_429 = true;
                     }
+                    let mut st = self.proxy_state.lock().unwrap_or_else(|e| e.into_inner());
+                    let dur = if is_429 {
+                        REG_PROXY_429_COOLDOWN
+                    } else {
+                        REG_PROXY_ERR_COOLDOWN
+                    };
+                    st.cooling.insert(proxy_addr.clone(), Instant::now() + dur);
                     last_err = Some(err);
                 }
             }
@@ -365,7 +428,7 @@ impl Registrar {
             let resp = match req.send().await {
                 Ok(r) => r,
                 Err(e) => {
-                    last_err = e.to_string();
+                    last_err = format_send_error(&e);
                     continue;
                 }
             };
@@ -579,5 +642,26 @@ mod tests {
         assert!(!is_safe_proxy_addr("127.0.0.1:10811/path"));
         assert!(!is_safe_proxy_addr("127.0.0.1:0"));
         assert!(!is_safe_proxy_addr("127.0.0.1"));
+    }
+
+    #[test]
+    fn cooling_skips_dead_proxies_and_resets_when_all_cooling() {
+        let proxies = vec![
+            "127.0.0.1:1081".to_string(),
+            "127.0.0.1:1082".to_string(),
+            "127.0.0.1:1083".to_string(),
+        ];
+        let now = Instant::now();
+        let mut cooling = HashMap::new();
+        cooling.insert("127.0.0.1:1081".to_string(), now + Duration::from_secs(60));
+        let (picked, all_cooling) = select_registration_proxies(&proxies, 0, &cooling, now, 3);
+        assert!(!all_cooling);
+        assert_eq!(picked, vec!["127.0.0.1:1082", "127.0.0.1:1083"]);
+
+        cooling.insert("127.0.0.1:1082".to_string(), now + Duration::from_secs(60));
+        cooling.insert("127.0.0.1:1083".to_string(), now + Duration::from_secs(60));
+        let (picked_all, all_cooling2) = select_registration_proxies(&proxies, 0, &cooling, now, 2);
+        assert!(all_cooling2);
+        assert_eq!(picked_all, vec!["127.0.0.1:1081", "127.0.0.1:1082"]);
     }
 }
