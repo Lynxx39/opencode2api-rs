@@ -21,6 +21,7 @@ Bun.serve({
     }
     const portHdr = req.headers.get("x-warp-socks-port");
     const direct = req.headers.get("x-relay-direct") === "1";
+    const noGzip = req.headers.get("x-relay-no-gzip") === "1";
     const proxyPort = portHdr ? Number(portHdr) : 0;
     if (!direct && (!Number.isInteger(proxyPort) || proxyPort < 1 || proxyPort > 65535)) {
       return new Response("missing or invalid x-warp-socks-port", { status: 400 });
@@ -36,6 +37,7 @@ Bun.serve({
         lk === "transfer-encoding" ||
         lk === "x-warp-socks-port" ||
         lk === "x-relay-direct" ||
+        lk === "x-relay-no-gzip" ||
         lk === "accept-encoding"
       ) {
         continue;
@@ -48,7 +50,7 @@ Bun.serve({
     let body = rawBody;
     let usedGzip = false;
     const hasEncoding = Object.keys(fwdHeaders).some((k) => k.toLowerCase() === "content-encoding");
-    if (rawBody && !hasEncoding && rawBody.byteLength >= 32768) {
+    if (rawBody && !hasEncoding && !noGzip && rawBody.byteLength >= 32768) {
       const gz = Bun.gzipSync(new Uint8Array(rawBody), { level: 1 });
       if (gz.byteLength < rawBody.byteLength) {
         body = gz;

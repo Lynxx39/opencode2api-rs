@@ -8,6 +8,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use futures_util::StreamExt;
 use rand::Rng;
 use reqwest::{Client, Proxy};
@@ -15,6 +17,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
+use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -987,6 +990,30 @@ async fn handle_inference(
     let payload_len = payload_bytes.len();
     drop(payload);
 
+    // Pre-gzip once before the retry loop so 2-7 MB bodies are neither copied
+    // uncompressed to bun-tls-relay nor re-gzipped on every 429 retry.
+    const GZIP_MIN_BYTES: usize = 32 * 1024;
+    let gzip_bytes: Option<Bytes> = if payload_len >= GZIP_MIN_BYTES {
+        let src = payload_bytes.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+            if enc.write_all(&src).is_ok() {
+                if let Ok(gz) = enc.finish() {
+                    if gz.len() < src.len() {
+                        return Some(Bytes::from(gz));
+                    }
+                }
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
+    let mut gzip_disabled = false;
+
     let upstream_base = state.cfg.upstream.anonymous.trim_end_matches('/');
     let url = format!("{upstream_base}{}", lane.path(upstream_base));
     let (egress_total, _) = state.egress.counts();
@@ -1077,7 +1104,17 @@ async fn handle_inference(
                 .header("anthropic-beta", "interleaved-thinking-2025-05-14"),
             Lane::Chat | Lane::Responses => req_builder.header(header::AUTHORIZATION, "Bearer public"),
         };
-        let send_fut = req_builder.body(payload_bytes.clone()).send();
+        let (body_to_send, attempt_used_gzip) = match (&gzip_bytes, gzip_disabled) {
+            (Some(gz), false) => (gz.clone(), true),
+            _ => (payload_bytes.clone(), false),
+        };
+        let using_relay = relay_client.is_some() && warp_port.is_some();
+        if attempt_used_gzip {
+            req_builder = req_builder.header(header::CONTENT_ENCODING, "gzip");
+        } else if gzip_disabled && using_relay {
+            req_builder = req_builder.header("x-relay-no-gzip", "1");
+        }
+        let send_fut = req_builder.body(body_to_send).send();
 
         let resp_res = tokio::time::timeout(header_timeout, send_fut).await;
         // Request body upload is done once headers arrive (or fail); release upload_sem
@@ -1323,6 +1360,27 @@ async fn handle_inference(
         let err_text = String::from_utf8_lossy(&err_bytes);
         let snippet: String = err_text.chars().take(300).collect();
         last_err = format!("upstream HTTP {}: {}", status.as_u16(), snippet);
+
+        if attempt_used_gzip
+            && !gzip_disabled
+            && attempt < max_attempts
+            && matches!(
+                status,
+                StatusCode::BAD_REQUEST
+                    | StatusCode::UNSUPPORTED_MEDIA_TYPE
+                    | StatusCode::UNPROCESSABLE_ENTITY
+            )
+        {
+            gzip_disabled = true;
+            warn!(
+                attempt,
+                status = status.as_u16(),
+                model = %model,
+                req_bytes = payload_len,
+                "upstream rejected gzip request body; retrying uncompressed"
+            );
+            continue;
+        }
 
         let is_region_error = err_text.contains("RegionError")
             || err_text.contains("not available in your country")
