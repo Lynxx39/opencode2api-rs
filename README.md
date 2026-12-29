@@ -57,6 +57,16 @@ Measured live on the same **Armbian Debian 12 STB** (`aarch64`, 4x Cortex-A53, 1
 
 ## Quick Start
 
+### 0. One-Command Setup (Recommended)
+
+```bash
+git clone https://github.com/Lynxx39/opencode2api-rs.git
+cd opencode2api-rs
+bash scripts/setup.sh
+```
+
+`setup.sh` checks `python3`, `curl`, `tar`, `unzip`, `bun`, `sing-box`, and `opencode2api-rs` (auto-installs missing ones, skips existing ones, SHA256-verifies the prebuilt ARM64 binary), generates `/etc/opencode2api/config.rs.json` with a random `server_keys` token, and runs the initial proxy harvest (`RUN_FARM=1` by default). Use `RUN_FARM=0` to skip harvesting, `AUTO_INSTALL=0` for check-only mode, or `FORCE_BUILD=1` to compile from source.
+
 ### 1. Configuration
 
 Copy `config.example.json` to `config.rs.json` and edit it:
@@ -141,14 +151,31 @@ Set `LimitNOFILE=65535` on `opencode2api-rs.service` (and `LimitNOFILE=8192` on 
 [Service]
 ExecStart=/usr/local/bin/opencode2api-rs --config /etc/opencode2api/config.rs.json
 LimitNOFILE=65535
-MemoryHigh=160M
-MemoryMax=256M
+MemoryHigh=300M
+MemoryMax=450M
 Restart=always
 ```
 
 ## OpenCode Plugin
 
-A zero-dependency OpenCode plugin is included in [`opencode-plugin/`](opencode-plugin/) (`opencode2api_status` and `opencode2api_models` tools, compatible with OpenCode 2.x and 1.x). Copy it to `~/.config/opencode/plugins/opencode2api-rs/` (or `%USERPROFILE%\.config\opencode\plugins\opencode2api-rs\` on Windows) and set `OPENCODE2API_URL` / `OPENCODE2API_KEY` if not using default `http://127.0.0.1:20129`.
+A zero-dependency OpenCode plugin (compatible with OpenCode 2.x and 1.x) is included in [`opencode-plugin/`](opencode-plugin/) and attached to GitHub Releases as `opencode-plugin.zip`:
+
+- **`opencode2api_status`** — queries `GET <url>/healthz` (status, uptime, active/cooling WARP exits, egress proxy counts, active requests/uploads).
+- **`opencode2api_models`** — lists available models from `GET <url>/v1/models` (uses `OPENCODE2API_KEY` if set).
+
+Install (no background loops or startup network calls):
+
+```powershell
+# Windows (PowerShell)
+Copy-Item -Recurse -Force ".\opencode-plugin" "$env:USERPROFILE\.config\opencode\plugins\opencode2api-rs"
+```
+
+```bash
+# Linux / macOS
+cp -r ./opencode-plugin ~/.config/opencode/plugins/opencode2api-rs
+```
+
+Set `OPENCODE2API_URL` (default `http://127.0.0.1:20129`) and optional `OPENCODE2API_KEY`, then restart OpenCode. See [`opencode-plugin/README.md`](opencode-plugin/README.md) for the `opencode.jsonc` provider snippet.
 
 ## API Usage
 
