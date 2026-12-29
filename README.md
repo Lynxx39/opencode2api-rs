@@ -101,7 +101,19 @@ cargo build --release --target aarch64-unknown-linux-musl
 
 On Linux (`aarch64`), a standard `cargo build --release` works directly.
 
-### 4. systemd Notes
+### 4. Optional Proxy Pool Automation (`scripts/`)
+
+`opencode2api-rs` automatically registers and rotates Cloudflare WARP exits from the proxy files you point it to. Two companion helper scripts are included in [`scripts/`](scripts/) for maintaining healthy SOCKS5 `UDP ASSOCIATE` lists:
+
+- **[`scripts/rescan_udp_proxies.py`](scripts/rescan_udp_proxies.py):** Zero-downtime SOCKS5 `UDP ASSOCIATE` + DNS (`1.1.1.1:53` with `txid`/`QR=1` verification) scanner. Sorts survivors by RTT and atomically replaces `udp_proxies.txt` (`opencode2api-rs` hot-reloads it by `mtime` with no restart).
+  ```bash
+  python3 scripts/rescan_udp_proxies.py \
+    --input /etc/opencode2api/vless_proxies.txt \
+    --output /etc/opencode2api/udp_proxies.txt
+  ```
+- **[`scripts/refresh_vless_pool.py`](scripts/refresh_vless_pool.py):** Fail-safe `sing-box` pool builder that validates candidates in batches (`sing-box check` with binary-split), filters non-global IPs (anti-SSRF), probes real UDP+DNS support, prefers unique server IPs for `/64` diversity, and atomically swaps `vless_pool.json`, `vless_proxies.txt`, and `udp_proxies.txt`. Requires `sing-box` and an input `configs/outbounds.json` (or your own `harvest_v2ray.py` fetcher). Paths are configurable via env vars (`OPENCODE2API_VPN_DIR`, `SING_BOX_BIN`, `PROXY_FILE`, `UDP_FILE`, `VLESS_POOL_SERVICE`, `LAN_BIND_IP`).
+
+### 5. systemd Notes
 
 Set `LimitNOFILE=65535` on `opencode2api-rs.service` (and `LimitNOFILE=8192` on `bun-tls-relay.service`). Each active WARP exit holds local sockets and a SOCKS5 UDP relay control stream; the default `1024` FD limit will exhaust quickly at `pool_size: 512`.
 
