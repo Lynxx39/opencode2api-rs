@@ -43,19 +43,15 @@ Bun.serve({
       fwdHeaders[k] = v;
     }
 
-    const hasBody = req.method !== "GET" && req.method !== "HEAD";
+    const body = req.method === "GET" || req.method === "HEAD" ? undefined : await req.arrayBuffer();
     const targetUrl = UPSTREAM_ORIGIN + u.pathname + u.search;
     const opts = {
       method: req.method,
       headers: fwdHeaders,
-      body: hasBody ? req.body : undefined,
+      body,
       redirect: "manual",
       signal: req.signal,
     };
-    if (hasBody) {
-      // Stream request bodies without buffering full 2-3 MB payloads in RAM.
-      opts.duplex = "half";
-    }
     if (!direct) {
       opts.proxy = `http://127.0.0.1:${proxyPort}`;
     }
