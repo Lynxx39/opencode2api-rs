@@ -32,7 +32,7 @@ const V2_TOOL_ORDER: &[&str] = &[
     "edit", "execute", "glob", "grep", "question", "read", "shell",
     "skill", "subagent", "webfetch", "websearch", "write", "patch",
 ];
-const MAX_CACHED_EGRESS_CLIENTS: usize = 512;
+const MAX_CACHED_EGRESS_CLIENTS: usize = 64;
 const COOLDOWN_429: Duration = Duration::from_secs(30 * 60);
 const COOLDOWN_ERR: Duration = Duration::from_secs(60);
 const WARP_EVICT_AFTER_CONSEC_ERRS: u32 = 3;
@@ -75,6 +75,7 @@ pub struct EgressPool {
     idle_per_host: usize,
     idle_timeout: Duration,
     use_bun_relay_for_warp: bool,
+    allow_proxy_fallback: bool,
     direct_client: Client,
     warp_pool: Option<Arc<WarpPool>>,
     inner: Mutex<EgressPoolInner>,
@@ -133,12 +134,19 @@ impl EgressPool {
 
         let use_bun_relay_for_warp = !cfg.warp.bun_relay_url.trim().is_empty()
             && cfg.upstream.anonymous.trim().starts_with("https://opencode.ai/");
-        info!(egress_proxies = list.len(), use_bun_relay_for_warp, "initialized multi-proxy egress pool");
+        let allow_proxy_fallback = cfg.warp.proxy_fallback;
+        info!(
+            egress_proxies = list.len(),
+            use_bun_relay_for_warp,
+            allow_proxy_fallback,
+            "initialized multi-proxy egress pool"
+        );
         Self {
             connect_timeout: Duration::from_secs(cfg.performance.connect_timeout_seconds.max(1)),
             idle_per_host: cfg.performance.max_idle_conns_per_host.max(2).min(16),
             idle_timeout: Duration::from_secs(cfg.performance.idle_conn_timeout_seconds.max(10)),
             use_bun_relay_for_warp,
+            allow_proxy_fallback,
             direct_client,
             warp_pool,
             inner: Mutex::new(EgressPoolInner {
@@ -244,6 +252,11 @@ impl EgressPool {
                         None => ("direct", None, None),
                     }
                 }
+            } else if self.warp_pool.is_some() && !self.allow_proxy_fallback {
+                // Fail closed when WARP is enabled with proxy_fallback=false:
+                // hammering raw VLESS proxies without the relay floods sockets
+                // and starves api.cloudflareclient.com registration recovery.
+                ("warp_empty", None, None)
             } else if inner.proxies.is_empty() {
                 ("direct", None, None)
             } else {
@@ -1072,6 +1085,18 @@ async fn handle_inference(
             },
         };
         let (proxy_label, mode, client, inflight_guard) = state.egress.next_client();
+        if mode == "warp_empty" {
+            drop(attempt_upload_permit);
+            last_status = StatusCode::SERVICE_UNAVAILABLE;
+            last_err = "WARP pool temporarily empty; waiting for refill".to_string();
+            let sleep_dur = rem_deadline.min(Duration::from_secs(2));
+            if sleep_dur.is_zero() {
+                break;
+            }
+            warn!(attempt, model = %model, wait_ms = sleep_dur.as_millis() as u64, "WARP pool empty (proxy_fallback=false); backing off");
+            tokio::time::sleep(sleep_dur).await;
+            continue;
+        }
         let warp_port = proxy_label
             .as_deref()
             .filter(|_| mode == "warp")
@@ -1433,5 +1458,10 @@ async fn handle_inference(
         break;
     }
 
-    error_response(last_status, last_err, "upstream_error")
+    let mut resp = error_response(last_status, last_err, "upstream_error");
+    if last_status == StatusCode::SERVICE_UNAVAILABLE {
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, "5".parse().unwrap());
+    }
+    resp
 }

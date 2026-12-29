@@ -513,8 +513,11 @@ impl WarpPool {
                 }
                 Err(RegisterError::Other(msg)) => {
                     inner.register_errors += 1;
-                    // Dead SOCKS5 registration proxies must not freeze the entire pool or busy-spin.
+                    inner.refill_failures += 1;
+                    // Dead SOCKS5 registration proxies must not freeze the entire pool or busy-spin;
+                    // exponential backoff only kicks in after REFILL_DUP_BACKOFF_THRESHOLD consecutive failures.
                     error_backoff_ms = 250;
+                    Self::maybe_backoff_locked(&mut inner);
                     warn!(error = %msg, "WARP registration failed; continuing next proxy");
                 }
             }
