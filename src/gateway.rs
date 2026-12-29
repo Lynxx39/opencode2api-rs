@@ -62,6 +62,7 @@ struct EgressPoolInner {
     proxies: Vec<String>,
     cooling: HashMap<String, Instant>,
     fail_counts: HashMap<String, u32>,
+    healthy: std::collections::HashSet<String>,
     clients: HashMap<String, Client>,
     next_idx: usize,
 }
@@ -141,6 +142,7 @@ impl EgressPool {
                 proxies: list,
                 cooling: HashMap::new(),
                 fail_counts: HashMap::new(),
+                healthy: std::collections::HashSet::new(),
                 clients: HashMap::new(),
                 next_idx: 0,
             }),
@@ -162,15 +164,35 @@ impl EgressPool {
                 .unwrap_or_default();
             if !warp_ready.is_empty() {
                 let len = warp_ready.len();
+                if inner.healthy.len() > len.saturating_mul(2) {
+                    let live: std::collections::HashSet<&str> =
+                        warp_ready.iter().map(String::as_str).collect();
+                    inner.healthy.retain(|u| live.contains(u.as_str()));
+                }
                 let mut picked = None;
+                // Pass 1: prefer non-cooling exits that previously completed a stream successfully.
                 for offset in 0..len {
                     let idx = (inner.next_idx + offset) % len;
                     let url = &warp_ready[idx];
-                    if !inner.cooling.contains_key(url) {
+                    if !inner.cooling.contains_key(url) && inner.healthy.contains(url) {
                         if let Some(guard) = self.warp_pool.as_ref().and_then(|p| p.checkout_by_proxy(url)) {
                             picked = Some((url.clone(), guard));
                             inner.next_idx = (idx + 1) % len;
                             break;
+                        }
+                    }
+                }
+                // Pass 2: any non-cooling WARP exit (allows newly registered exits to prove themselves).
+                if picked.is_none() {
+                    for offset in 0..len {
+                        let idx = (inner.next_idx + offset) % len;
+                        let url = &warp_ready[idx];
+                        if !inner.cooling.contains_key(url) {
+                            if let Some(guard) = self.warp_pool.as_ref().and_then(|p| p.checkout_by_proxy(url)) {
+                                picked = Some((url.clone(), guard));
+                                inner.next_idx = (idx + 1) % len;
+                                break;
+                            }
                         }
                     }
                 }
@@ -259,7 +281,9 @@ impl EgressPool {
     }
 
     pub fn mark_success(&self, proxy_url: &str) {
-        self.inner.lock().unwrap().fail_counts.remove(proxy_url);
+        let mut inner = self.inner.lock().unwrap();
+        inner.fail_counts.remove(proxy_url);
+        inner.healthy.insert(proxy_url.to_string());
     }
 
     pub fn mark_cooldown(&self, proxy_url: &str, is_429: bool) {
@@ -267,6 +291,7 @@ impl EgressPool {
             let mut inner = self.inner.lock().unwrap();
             let dur = if is_429 { COOLDOWN_429 } else { COOLDOWN_ERR };
             inner.cooling.insert(proxy_url.to_string(), Instant::now() + dur);
+            inner.healthy.remove(proxy_url);
             if !is_429 {
                 inner.clients.remove(proxy_url);
                 let cnt = inner.fail_counts.entry(proxy_url.to_string()).or_insert(0);

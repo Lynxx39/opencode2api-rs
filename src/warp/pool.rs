@@ -645,7 +645,31 @@ impl WarpPool {
             }
         };
         if removed {
-            self.spawn_refill();
+            if is_429 {
+                let jitter_ms = 150 + (rand::random::<u64>() % 350);
+                let schedule = {
+                    let mut inner = self.inner.lock().unwrap();
+                    if inner.closed || inner.wakeup_scheduled {
+                        false
+                    } else {
+                        inner.wakeup_scheduled = true;
+                        true
+                    }
+                };
+                if schedule {
+                    let pool = Arc::clone(self);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(jitter_ms)).await;
+                        {
+                            let mut inner = pool.inner.lock().unwrap();
+                            inner.wakeup_scheduled = false;
+                        }
+                        pool.spawn_refill();
+                    });
+                }
+            } else {
+                self.spawn_refill();
+            }
         }
         removed
     }

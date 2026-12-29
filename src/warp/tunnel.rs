@@ -26,7 +26,7 @@ use super::{parse_warp_address, Registration, Stack};
 
 const WG_MTU: usize = 1280;
 const WG_BUF: usize = 1600;
-const KEEPALIVE_SECS: u16 = 25;
+const KEEPALIVE_SECS: u16 = 15;
 const SOCK_RX_BUF: usize = 128 * 1024;
 const SOCK_TX_BUF: usize = 128 * 1024;
 const CLIENT_CHUNK_SIZE: usize = 16 * 1024;
