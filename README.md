@@ -1,0 +1,117 @@
+# opencode2api-rs (opencode2api-rust)
+
+Low-memory Rust rewrite of `opencode2api`: an OpenAI- and Anthropic-compatible local API gateway for `https://opencode.ai/inference` free-tier models, built to run reliably on constrained ARM64 devices (e.g. Debian STB with 1.8 GiB RAM).
+
+## What It Does
+
+- Exposes OpenAI/Anthropic-compatible endpoints locally:
+  - `POST /v1/chat/completions`
+  - `POST /v1/messages`
+  - `POST /v1/responses`
+  - `GET /v1/models` (polls upstream `models.refresh_seconds`, optional `free_only`)
+  - `GET /healthz` (aggregate health and WARP pool counters)
+- Manages up to **512** per-exit Cloudflare WARP IPv6 userspace tunnels (`boringtun` + `smoltcp`) routed through SOCKS5 `UDP ASSOCIATE` relays (`udp_proxy_file`), deduplicating exits by **probed public egress `/64`**.
+- Uses **RAII exclusive UDP proxy leasing** (`UdpLease`) and **reference-counted draining** (`InFlightGuard`) so concurrent refill workers do not fight over the same relay node and in-flight SSE streams are not cut mid-response on `429` eviction.
+- Applies bounded TCP backpressure (`mpsc::channel(16)` x 16 KiB = 256 KiB per connection) in the userspace tunnel instead of dropping large coding prompts mid-upload (HTTP body limit is **16 MiB**).
+- Pairs with `bun_tls_relay.js` (loopback-only Bun `fetch()` relay) to preserve Bun's native TLS JA4 fingerprint when forwarding to `https://opencode.ai/inference/` or `/zen/`.
+- Automatically injects OpenCode v2 canonical headers/prompt and merges any missing official v2 tool definitions when callers supply custom tools, while preserving `tool_calls` when collapsing SSE streams for `stream: false`.
+- Retries and cools exits automatically on `429 FreeUsageLimitError`, `5xx`, and geo-block `RegionError` (`not available in your country`).
+
+## Architecture
+
+```text
+Client (OpenCode PC / router9-lite / SDK)
+   |
+   v
+opencode2api-rs (127.0.0.1:20129)
+   |-- WARP pool (boringtun + smoltcp, up to 512 exits via SOCKS5 UDP relay)
+   |-- bun_tls_relay.js (127.0.0.1:20141, loopback-only Bun fetch JA4 relay)
+   v
+https://opencode.ai/inference/...
+```
+
+## Quick Start
+
+### 1. Configuration
+
+Copy `config.example.json` to `config.rs.json` and edit it:
+
+- `listen`: Bind address (defaults to `127.0.0.1:20129`). Binding non-loopback with empty `server_keys` fails closed.
+- `server_keys`: Allowed bearer/`x-api-key` tokens.
+- `warp.enabled`: Enable the userspace WARP pool.
+- `warp.pool_size` / `warp.preload_cap`: Target/preloaded tunnel count (1..512).
+- `warp.max_refill_workers`: Concurrent registration/probe workers (default `8`, max `32`).
+- `warp.register_proxy_file`: Newline-delimited `host:port` SOCKS5 proxies for Cloudflare `/reg`.
+- `warp.udp_proxy_file`: Newline-delimited `host:port` SOCKS5 proxies supporting `UDP ASSOCIATE` for WireGuard tunnels.
+- `warp.bun_relay_url`: Loopback URL of `bun_tls_relay.js` (e.g. `http://127.0.0.1:20141`).
+- `performance.attempt_timeout_seconds`: Caps per-attempt header wait (scaled `25s` for `<256 KiB` bodies, `45s` for `>=256 KiB` bodies).
+- `reasoning.effort` / `reasoning.effort_by_model`: Default `reasoning_effort` injected when omitted.
+
+### 2. Run
+
+```bash
+# Start loopback Bun TLS relay
+bun bun_tls_relay.js
+
+# Start Rust gateway
+./opencode2api-rs --config /etc/opencode2api/config.rs.json
+```
+
+### 3. Build for ARM64 Linux (`aarch64-unknown-linux-musl`)
+
+Example cross-compile on Windows using Zig as C compiler/linker wrapper:
+
+```powershell
+$env:RUSTFLAGS = "-C link-self-contained=no"
+$env:CC_aarch64_unknown_linux_musl = "<path-to-zig-aarch64-cc.cmd>"
+$env:AR_aarch64_unknown_linux_musl = "<path-to-zig-ar.cmd>"
+$env:CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER = "<path-to-zig-aarch64-cc.cmd>"
+cargo build --release --target aarch64-unknown-linux-musl
+```
+
+On Linux (`aarch64`), a standard `cargo build --release` works directly.
+
+### 4. systemd Notes
+
+Set `LimitNOFILE=65535` on `opencode2api-rs.service` (and `LimitNOFILE=8192` on `bun-tls-relay.service`). Each active WARP exit holds local sockets and a SOCKS5 UDP relay control stream; the default `1024` FD limit will exhaust quickly at `pool_size: 512`.
+
+```ini
+[Service]
+ExecStart=/usr/local/bin/opencode2api-rs --config /etc/opencode2api/config.rs.json
+LimitNOFILE=65535
+MemoryHigh=160M
+MemoryMax=256M
+Restart=always
+```
+
+## API Usage
+
+```bash
+curl http://127.0.0.1:20129/healthz
+
+curl http://127.0.0.1:20129/v1/chat/completions \
+  -H "Authorization: Bearer <YOUR_SERVER_KEY>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "deepseek-v4.1-flash-free",
+    "stream": true,
+    "messages": [{"role": "user", "content": "Hello"}]
+  }'
+```
+
+## Troubleshooting
+
+- **`429 FreeUsageLimitError`**: Triggered by an exhausted `/64` exit, non-canonical session ID, non-Bun TLS fingerprint (ensure `bun_tls_relay.js` is running and `warp.bun_relay_url` is set), or missing official v2 tool names (auto-merged by `gateway.rs`).
+- **`RegionError: This model is not available in your country`**: Some public UDP relays exit in geo-blocked regions; `opencode2api-rs` cools those exits and retries automatically.
+- **`ECONNRESET` on large prompts**: Fixed by replacing the old 512 KiB pending buffer drop with bounded channel backpressure (`mpsc::channel(16)`). Upstream model token limits still apply (`HTTP 400 context_length_exceeded`).
+- **`os error 24` (Too many open files)**: Raise `LimitNOFILE=65535` in systemd.
+
+## Security Notes
+
+- Never commit real `server_keys`, `zen_keys`, `go_keys`, or private proxy lists (`vless_proxies.txt`, `udp_proxies.txt`).
+- Keep `opencode2api-rs` and `bun_tls_relay.js` bound to loopback (`127.0.0.1`) unless protected by strong `server_keys` and an authenticating reverse proxy.
+- `bun_tls_relay.js` strictly restricts forwarding to `https://opencode.ai/inference/` and `/zen/`.
+
+## License
+
+TBD (add LICENSE matching upstream `opencode2api` when publishing the fork).

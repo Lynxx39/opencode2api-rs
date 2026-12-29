@@ -1,0 +1,1103 @@
+use crate::config::Config;
+use crate::models::{ModelCatalog, ModelEntry};
+use crate::warp::pool::{InFlightGuard, WarpPool};
+use axum::body::Body;
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use bytes::Bytes;
+use futures_util::StreamExt;
+use rand::Rng;
+use reqwest::{Client, Proxy};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::fs;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tracing::{info, warn};
+
+const OPENCODE_PROMPT_V2: &str = include_str!("assets/opencode_prompt_v2.txt");
+const OPENCODE_TOOLS_V2_JSON: &str = include_str!("assets/opencode_tools.json");
+const OPENCODE_PROMPT_MARKER: &str = "You are opencode, an interactive CLI tool";
+const OPENCODE_V2_USER_AGENT: &str = "opencode/latest/2.1.1/cli";
+const OPENCODE_SKILLS: &str = "Skills provide specialized instructions and workflows for specific tasks.\nUse the skill tool to load a skill when a task matches its description.\n<available_skills>\n  <skill>\n    <name>customize-opencode</name>\n    <description>Use ONLY when the user is editing or creating opencode's own configuration: opencode.json, opencode.jsonc, files under .opencode/, or files under ~/.config/opencode/. Also use when creating or fixing opencode agents, subagents, skills, plugins, MCP servers, or permission rules. Do not use for the user's own application code, or for any project that is not configuring opencode itself.</description>\n    <location>&lt;built-in&gt;</location>\n  </skill>\n</available_skills>";
+const V2_TOOL_ORDER: &[&str] = &[
+    "edit", "execute", "glob", "grep", "question", "read", "shell",
+    "skill", "subagent", "webfetch", "websearch", "write", "patch",
+];
+const MAX_CACHED_EGRESS_CLIENTS: usize = 512;
+const COOLDOWN_429: Duration = Duration::from_secs(30 * 60);
+const COOLDOWN_ERR: Duration = Duration::from_secs(60);
+const WARP_EVICT_AFTER_CONSEC_ERRS: u32 = 3;
+
+static REQ_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy)]
+enum Lane {
+    Chat,
+    Messages,
+    Responses,
+}
+
+impl Lane {
+    fn path(self, upstream_base: &str) -> String {
+        let base_trimmed = upstream_base.trim_end_matches('/');
+        let is_inference = base_trimmed.ends_with("/inference");
+        match (self, is_inference) {
+            (Self::Chat, true) => "/openai/v1/chat/completions".to_string(),
+            (Self::Chat, false) => "/v1/chat/completions".to_string(),
+            (Self::Responses, true) => "/openai/v1/responses".to_string(),
+            (Self::Responses, false) => "/v1/responses".to_string(),
+            (Self::Messages, true) => "/anthropic/v1/messages?beta=true".to_string(),
+            (Self::Messages, false) => "/v1/messages".to_string(),
+        }
+    }
+}
+
+struct EgressPoolInner {
+    proxies: Vec<String>,
+    cooling: HashMap<String, Instant>,
+    fail_counts: HashMap<String, u32>,
+    clients: HashMap<String, Client>,
+    next_idx: usize,
+}
+
+pub struct EgressPool {
+    connect_timeout: Duration,
+    idle_per_host: usize,
+    idle_timeout: Duration,
+    use_bun_relay_for_warp: bool,
+    direct_client: Client,
+    warp_pool: Option<Arc<WarpPool>>,
+    inner: Mutex<EgressPoolInner>,
+}
+
+impl EgressPool {
+    pub fn new(
+        cfg: &Config,
+        direct_client: Client,
+        warp_pool: Option<Arc<WarpPool>>,
+    ) -> Self {
+        let mut list: Vec<String> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+
+        let mut push_unique = |raw: &str| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                return;
+            }
+            let normalized = if trimmed.contains("://") {
+                trimmed.to_string()
+            } else {
+                format!("socks5h://{}", trimmed.trim_end_matches('/'))
+            };
+            if seen.insert(normalized.clone()) {
+                list.push(normalized);
+            }
+        };
+
+        // Prefer verified UDP/alive pool nodes first, then broader proxy list, then static config proxies.
+        for path in [
+            cfg.warp.udp_proxy_file.as_str(),
+            cfg.proxyfile.as_str(),
+            cfg.warp.register_proxy_file.as_str(),
+        ] {
+            let p = path.trim();
+            if p.is_empty() {
+                continue;
+            }
+            if let Ok(raw) = fs::read_to_string(p) {
+                for line in raw.lines() {
+                    let cleaned = line
+                        .trim()
+                        .strip_prefix("socks5://")
+                        .or_else(|| line.trim().strip_prefix("socks://"))
+                        .unwrap_or(line.trim());
+                    if is_safe_proxy_entry(cleaned) {
+                        push_unique(cleaned);
+                    }
+                }
+            }
+        }
+        for p in &cfg.proxies {
+            push_unique(p);
+        }
+
+        let use_bun_relay_for_warp = !cfg.warp.bun_relay_url.trim().is_empty()
+            && cfg.upstream.anonymous.trim().starts_with("https://opencode.ai/");
+        info!(egress_proxies = list.len(), use_bun_relay_for_warp, "initialized multi-proxy egress pool");
+        Self {
+            connect_timeout: Duration::from_secs(cfg.performance.connect_timeout_seconds.max(1)),
+            idle_per_host: cfg.performance.max_idle_conns_per_host.max(2).min(16),
+            idle_timeout: Duration::from_secs(cfg.performance.idle_conn_timeout_seconds.max(10)),
+            use_bun_relay_for_warp,
+            direct_client,
+            warp_pool,
+            inner: Mutex::new(EgressPoolInner {
+                proxies: list,
+                cooling: HashMap::new(),
+                fail_counts: HashMap::new(),
+                clients: HashMap::new(),
+                next_idx: 0,
+            }),
+        }
+    }
+
+    pub fn next_client(&self) -> (Option<String>, &'static str, Client, Option<InFlightGuard>) {
+        let (mode, proxy_url, inflight) = {
+            let mut inner = self.inner.lock().unwrap();
+            let now = Instant::now();
+            inner.cooling.retain(|_, until| *until > now);
+
+            // Verified per-exit WARP IPv6 tunnels always take priority: each one
+            // egresses from its own /64, which is what clears FreeUsageLimitError.
+            let warp_ready = self
+                .warp_pool
+                .as_ref()
+                .map(|p| p.ready_proxies())
+                .unwrap_or_default();
+            if !warp_ready.is_empty() {
+                let len = warp_ready.len();
+                let mut picked = None;
+                for offset in 0..len {
+                    let idx = (inner.next_idx + offset) % len;
+                    let url = &warp_ready[idx];
+                    if !inner.cooling.contains_key(url) {
+                        if let Some(guard) = self.warp_pool.as_ref().and_then(|p| p.checkout_by_proxy(url)) {
+                            picked = Some((url.clone(), guard));
+                            inner.next_idx = (idx + 1) % len;
+                            break;
+                        }
+                    }
+                }
+                if let Some((u, g)) = picked {
+                    ("warp", Some(u), Some(g))
+                } else {
+                    let mut fallback = None;
+                    for offset in 0..len {
+                        let idx = (inner.next_idx + offset) % len;
+                        let url = &warp_ready[idx];
+                        if let Some(guard) = self.warp_pool.as_ref().and_then(|p| p.checkout_by_proxy(url)) {
+                            fallback = Some((url.clone(), guard));
+                            inner.next_idx = (idx + 1) % len;
+                            break;
+                        }
+                    }
+                    match fallback {
+                        Some((u, g)) => ("warp", Some(u), Some(g)),
+                        None => ("direct", None, None),
+                    }
+                }
+            } else if inner.proxies.is_empty() {
+                ("direct", None, None)
+            } else {
+                let len = inner.proxies.len();
+                let mut picked = None;
+                for offset in 0..len {
+                    let idx = (inner.next_idx + offset) % len;
+                    let candidate = &inner.proxies[idx];
+                    if !inner.cooling.contains_key(candidate) {
+                        picked = Some(candidate.clone());
+                        inner.next_idx = (idx + 1) % len;
+                        break;
+                    }
+                }
+                (
+                    "vless",
+                    picked.or_else(|| {
+                        let idx = inner.next_idx % len;
+                        inner.next_idx = (idx + 1) % len;
+                        Some(inner.proxies[idx].clone())
+                    }),
+                    None,
+                )
+            }
+        };
+
+        let Some(url) = proxy_url else {
+            return (None, mode, self.direct_client.clone(), None);
+        };
+
+        // When Bun relay handles WARP requests, skip allocating unused reqwest SOCKS5 clients.
+        if mode == "warp" && self.use_bun_relay_for_warp {
+            return (Some(url), mode, self.direct_client.clone(), inflight);
+        }
+
+        if let Some(c) = self.inner.lock().unwrap().clients.get(&url).cloned() {
+            return (Some(url), mode, c, inflight);
+        }
+
+        let built = Proxy::all(&url).ok().and_then(|proxy| {
+            Client::builder()
+                .proxy(proxy)
+                .connect_timeout(self.connect_timeout)
+                // Never set global .timeout(): keep SSE streaming bodies unbounded.
+                .pool_max_idle_per_host(self.idle_per_host)
+                .pool_idle_timeout(self.idle_timeout)
+                .build()
+                .ok()
+        });
+
+        match built {
+            Some(client) => {
+                let mut inner = self.inner.lock().unwrap();
+                if inner.clients.len() >= MAX_CACHED_EGRESS_CLIENTS {
+                    // Evict one entry lazily instead of wiping the whole cache.
+                    if let Some(evict_key) = inner.clients.keys().next().cloned() {
+                        inner.clients.remove(&evict_key);
+                    }
+                }
+                inner.clients.insert(url.clone(), client.clone());
+                (Some(url), mode, client, inflight)
+            }
+            None => (Some(url), mode, self.direct_client.clone(), inflight),
+        }
+    }
+
+    pub fn mark_success(&self, proxy_url: &str) {
+        self.inner.lock().unwrap().fail_counts.remove(proxy_url);
+    }
+
+    pub fn mark_cooldown(&self, proxy_url: &str, is_429: bool) {
+        let should_evict_warp = {
+            let mut inner = self.inner.lock().unwrap();
+            let dur = if is_429 { COOLDOWN_429 } else { COOLDOWN_ERR };
+            inner.cooling.insert(proxy_url.to_string(), Instant::now() + dur);
+            if !is_429 {
+                inner.clients.remove(proxy_url);
+                let cnt = inner.fail_counts.entry(proxy_url.to_string()).or_insert(0);
+                *cnt = cnt.saturating_add(1);
+                if *cnt >= WARP_EVICT_AFTER_CONSEC_ERRS {
+                    inner.fail_counts.remove(proxy_url);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                inner.fail_counts.remove(proxy_url);
+                true
+            }
+        };
+        if should_evict_warp {
+            if let Some(pool) = &self.warp_pool {
+                pool.cool_exit_by_proxy(proxy_url, is_429);
+            }
+        }
+    }
+
+    pub fn counts(&self) -> (usize, usize) {
+        let mut inner = self.inner.lock().unwrap();
+        let now = Instant::now();
+        inner.cooling.retain(|_, until| *until > now);
+        (inner.proxies.len(), inner.cooling.len())
+    }
+}
+
+fn is_safe_proxy_entry(s: &str) -> bool {
+    if s.is_empty() || s.len() > 260 {
+        return false;
+    }
+    if s.chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '@' | '/' | '?' | '#'))
+    {
+        return false;
+    }
+    s.parse::<std::net::SocketAddr>().is_ok()
+        || s.rsplit_once(':').is_some_and(|(h, p)| !h.is_empty() && p.parse::<u16>().is_ok_and(|n| n > 0))
+}
+
+pub struct AppState {
+    pub cfg: Config,
+    pub egress: EgressPool,
+    pub catalog: Arc<ModelCatalog>,
+    pub warp_pool: Option<Arc<WarpPool>>,
+    pub started_at: Instant,
+}
+
+#[derive(Serialize)]
+struct HealthWarp {
+    stack: String,
+    size: usize,
+    preload: usize,
+    max_refill_workers: usize,
+    active: usize,
+    cooling: usize,
+    udp_proxies_loaded: usize,
+    duplicates_discarded: u64,
+    register_errors: u64,
+    transport_mode: &'static str,
+}
+
+#[derive(Serialize)]
+struct HealthResponse {
+    status: &'static str,
+    ready: bool,
+    version: &'static str,
+    uptime_seconds: u64,
+    models_cached: usize,
+    egress_proxies_loaded: usize,
+    egress_proxies_cooling: usize,
+    warp: Option<HealthWarp>,
+    proxy_configured: bool,
+}
+
+#[derive(Serialize)]
+struct ModelsResponse {
+    object: &'static str,
+    data: Vec<ModelEntry>,
+}
+
+pub fn router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/healthz", get(handle_health))
+        .route("/v1/models", get(handle_models))
+        .route("/v1/chat/completions", post(handle_chat_completions))
+        .route("/v1/messages", post(handle_messages))
+        .route("/v1/responses", post(handle_responses))
+        // 16 MiB caps memory spikes on 1.8 GiB STB while still allowing large coding prompts.
+        .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
+        .with_state(state)
+}
+
+fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
+    if let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        if let Some(tok) = auth
+            .strip_prefix("Bearer ")
+            .or_else(|| auth.strip_prefix("bearer "))
+        {
+            return Some(tok.trim());
+        }
+    }
+    if let Some(key) = headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
+        return Some(key.trim());
+    }
+    None
+}
+
+fn error_response(status: StatusCode, message: impl Into<String>, err_type: &str) -> Response {
+    let body = json!({
+        "error": {
+            "message": message.into(),
+            "type": err_type,
+            "code": status.as_u16()
+        }
+    });
+    (status, Json(body)).into_response()
+}
+
+async fn handle_health(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
+    let (models_cached, _models_last_error) = state.catalog.status();
+    let (egress_proxies_loaded, egress_proxies_cooling) = state.egress.counts();
+    let warp = state.warp_pool.as_ref().map(|p| {
+        let s = p.snapshot();
+        HealthWarp {
+            stack: s.stack,
+            size: s.size,
+            preload: s.preload,
+            max_refill_workers: s.max_refill_workers,
+            active: s.active,
+            cooling: s.cooling,
+            udp_proxies_loaded: s.udp_proxies_loaded,
+            duplicates_discarded: s.duplicates_discarded,
+            register_errors: s.register_errors,
+            transport_mode: s.transport_mode,
+        }
+    });
+    let ready = models_cached > 0;
+    Json(HealthResponse {
+        status: if ready { "ok" } else { "starting" },
+        ready,
+        version: env!("CARGO_PKG_VERSION"),
+        uptime_seconds: state.started_at.elapsed().as_secs(),
+        models_cached,
+        egress_proxies_loaded,
+        egress_proxies_cooling,
+        warp,
+        proxy_configured: egress_proxies_loaded > 0 || !state.cfg.proxies.is_empty(),
+    })
+}
+
+async fn handle_models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if !state.cfg.is_authorized(extract_bearer(&headers)) {
+        return error_response(StatusCode::UNAUTHORIZED, "invalid API key", "authentication_error");
+    }
+    let data = state.catalog.list();
+    (StatusCode::OK, Json(ModelsResponse { object: "list", data })).into_response()
+}
+
+async fn handle_chat_completions(
+    state: State<Arc<AppState>>,
+    headers: HeaderMap,
+    payload: Json<Value>,
+) -> Response {
+    handle_inference(state, headers, payload, Lane::Chat).await
+}
+
+async fn handle_messages(
+    state: State<Arc<AppState>>,
+    headers: HeaderMap,
+    payload: Json<Value>,
+) -> Response {
+    handle_inference(state, headers, payload, Lane::Messages).await
+}
+
+async fn handle_responses(
+    state: State<Arc<AppState>>,
+    headers: HeaderMap,
+    payload: Json<Value>,
+) -> Response {
+    handle_inference(state, headers, payload, Lane::Responses).await
+}
+
+fn official_v2_tools(lane: Lane) -> Vec<Value> {
+    static TOOLS_PARSED: OnceLock<Value> = OnceLock::new();
+    let parsed = TOOLS_PARSED
+        .get_or_init(|| serde_json::from_str(OPENCODE_TOOLS_V2_JSON).unwrap_or(Value::Null));
+    let Some(map) = parsed.as_object() else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(V2_TOOL_ORDER.len());
+    for &name in V2_TOOL_ORDER {
+        let Some(def) = map.get(name) else {
+            continue;
+        };
+        let description = def
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("Agent tool");
+        let parameters = def
+            .get("parameters")
+            .cloned()
+            .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+        let entry = match lane {
+            Lane::Chat => json!({
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": description,
+                    "parameters": parameters,
+                    "strict": false
+                }
+            }),
+            Lane::Messages => json!({
+                "name": name,
+                "description": description,
+                "input_schema": parameters
+            }),
+            Lane::Responses => json!({
+                "type": "function",
+                "name": name,
+                "description": description,
+                "parameters": parameters
+            }),
+        };
+        out.push(entry);
+    }
+    out
+}
+
+const BASE62: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+/// Returns true when `s` matches OpenCode's canonical descending session layout:
+/// `ses_` + 12 hex descending timestamp (low 12 bits 0xFC0..=0xFFF) + 14 Base62.
+fn is_canonical_session_id(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() != 30 || !bytes.starts_with(b"ses_") {
+        return false;
+    }
+    let hex_part = &bytes[4..16];
+    let tail_part = &bytes[16..30];
+    if !hex_part.iter().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b)) {
+        return false;
+    }
+    if !tail_part.iter().all(|b| b.is_ascii_alphanumeric()) {
+        return false;
+    }
+    // Check low 12 bits match 0xFC0..=0xFFF (counter 1..=63).
+    hex_part[9] == b'f' && matches!(hex_part[10], b'c' | b'd' | b'e' | b'f')
+}
+
+/// Mints a valid descending-timestamp session ID matching Go `CanonicalSessionID`.
+/// OpenCode's v2 free-tier gate rejects non-descending IDs or timestamps >1y from now
+/// with HTTP 429 "Free usage limit reached".
+fn mint_canonical_session_id() -> String {
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let ascending = (ms << 12) | 1u64;
+    let descending = (!ascending) & ((1u64 << 48) - 1);
+    let mut rng = rand::thread_rng();
+    let mut out = format!("ses_{descending:012x}");
+    for _ in 0..14 {
+        let idx = rng.gen_range(0..BASE62.len());
+        out.push(BASE62[idx] as char);
+    }
+    out
+}
+
+/// Mints a fresh 40-char lowercase hex project ID per request so the free-tier
+/// quota bucket (`project_id` + egress) is never pre-burned across unrelated callers.
+fn mint_project_hex() -> String {
+    let mut buf = [0u8; 20];
+    rand::thread_rng().fill(&mut buf);
+    let mut out = String::with_capacity(40);
+    for b in buf {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn is_hex40(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Collapses an OpenAI Chat Completions SSE stream into one plain JSON completion
+/// object when the downstream caller asked for `stream: false`.
+fn collapse_chat_sse(sse_text: &str, fallback_model: &str) -> Value {
+    let mut id = String::new();
+    let mut created: i64 = 0;
+    let mut model = fallback_model.to_string();
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    let mut tool_calls: Vec<Value> = Vec::new();
+    let mut finish_reason = "stop".to_string();
+    let mut usage: Option<Value> = None;
+
+    for raw_line in sse_text.lines() {
+        let line = raw_line.trim();
+        let Some(data) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim();
+        if data.is_empty() || data == "[DONE]" {
+            continue;
+        }
+        let Ok(chunk) = serde_json::from_str::<Value>(data) else {
+            continue;
+        };
+        if id.is_empty() {
+            if let Some(v) = chunk.get("id").and_then(Value::as_str) {
+                id = v.to_string();
+            }
+        }
+        if created == 0 {
+            if let Some(v) = chunk.get("created").and_then(Value::as_i64) {
+                created = v;
+            }
+        }
+        if let Some(v) = chunk.get("model").and_then(Value::as_str) {
+            if !v.is_empty() {
+                model = v.to_string();
+            }
+        }
+        if let Some(u) = chunk.get("usage") {
+            if u.is_object() {
+                usage = Some(u.clone());
+            }
+        }
+        if let Some(choice) = chunk.get("choices").and_then(Value::as_array).and_then(|a| a.first()) {
+            if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str) {
+                if !fr.is_empty() {
+                    finish_reason = fr.to_string();
+                }
+            }
+            if let Some(delta) = choice.get("delta") {
+                if let Some(c) = delta.get("content").and_then(Value::as_str) {
+                    content.push_str(c);
+                }
+                if let Some(r) = delta.get("reasoning_content").and_then(Value::as_str) {
+                    reasoning.push_str(r);
+                }
+                if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
+                    for tc in tcs {
+                        let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                        if idx >= 64 {
+                            continue;
+                        }
+                        while tool_calls.len() <= idx {
+                            tool_calls.push(json!({
+                                "id": "",
+                                "type": "function",
+                                "function": { "name": "", "arguments": "" }
+                            }));
+                        }
+                        let slot = &mut tool_calls[idx];
+                        if let Some(tid) = tc.get("id").and_then(Value::as_str) {
+                            if !tid.is_empty() {
+                                slot["id"] = Value::String(tid.to_string());
+                            }
+                        }
+                        if let Some(ty) = tc.get("type").and_then(Value::as_str) {
+                            if !ty.is_empty() {
+                                slot["type"] = Value::String(ty.to_string());
+                            }
+                        }
+                        if let Some(fn_obj) = tc.get("function") {
+                            if let Some(name) = fn_obj.get("name").and_then(Value::as_str) {
+                                let cur = slot["function"]["name"].as_str().unwrap_or("").to_string();
+                                slot["function"]["name"] = Value::String(format!("{cur}{name}"));
+                            }
+                            if let Some(args) = fn_obj.get("arguments").and_then(Value::as_str) {
+                                let cur = slot["function"]["arguments"].as_str().unwrap_or("").to_string();
+                                slot["function"]["arguments"] = Value::String(format!("{cur}{args}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut message = json!({
+        "role": "assistant",
+        "content": if content.is_empty() && !tool_calls.is_empty() {
+            Value::Null
+        } else {
+            Value::String(content)
+        },
+    });
+    if !tool_calls.is_empty() {
+        message["tool_calls"] = Value::Array(tool_calls);
+    }
+    if !reasoning.is_empty() {
+        message["reasoning_content"] = Value::String(reasoning);
+    }
+    let mut obj = json!({
+        "id": id,
+        "object": "chat.completion",
+        "created": created,
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "message": message,
+            "finish_reason": finish_reason,
+        }],
+    });
+    if let Some(u) = usage {
+        obj["usage"] = u;
+    }
+    obj
+}
+
+fn inject_official_prompt(payload: &mut Value, lane: Lane, model: &str) {
+    let api_model = model.strip_prefix("opencode/").unwrap_or(model).trim();
+    let model_label = if api_model.is_empty() { "unknown" } else { api_model };
+    let env_block = format!(
+        "You are powered by the model named {model_label}. The exact model ID is opencode/{model_label}\nHere is some useful information about the environment you are running in:\n<env>\n  Working directory: unknown\n  Workspace root folder: unknown\n  Is directory a git repo: unknown\n  Platform: unknown\n</env>\n{OPENCODE_SKILLS}"
+    );
+    let prompt = format!("{OPENCODE_PROMPT_V2}{env_block}");
+
+    match lane {
+        Lane::Chat => {
+            if let Some(msgs) = payload.get_mut("messages").and_then(Value::as_array_mut) {
+                let already = msgs.iter().any(|m| {
+                    m.get("content")
+                        .and_then(Value::as_str)
+                        .is_some_and(|c| c.contains(OPENCODE_PROMPT_MARKER))
+                });
+                if !already {
+                    msgs.insert(0, json!({ "role": "system", "content": prompt }));
+                }
+            }
+        }
+        Lane::Messages => {
+            let already = match payload.get("system") {
+                Some(Value::String(s)) => s.contains(OPENCODE_PROMPT_MARKER),
+                Some(Value::Array(arr)) => arr.iter().any(|b| {
+                    b.get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| t.contains(OPENCODE_PROMPT_MARKER))
+                }),
+                _ => false,
+            };
+            if !already {
+                match payload.get_mut("system") {
+                    Some(Value::Array(arr)) => {
+                        arr.insert(0, json!({ "type": "text", "text": prompt }));
+                    }
+                    Some(Value::String(existing)) if !existing.trim().is_empty() => {
+                        payload["system"] = Value::String(format!("{prompt}\n\n{existing}"));
+                    }
+                    _ => {
+                        payload["system"] = Value::String(prompt);
+                    }
+                }
+            }
+        }
+        Lane::Responses => {
+            let already = payload
+                .get("instructions")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.contains(OPENCODE_PROMPT_MARKER));
+            if !already {
+                payload["instructions"] = Value::String(prompt);
+            }
+        }
+    }
+
+    // Ensure all 13 official OpenCode v2 tool names are present: OpenCode's free-tier
+    // gate returns HTTP 429 FreeUsageLimitError when custom tools omit them.
+    let official_tools = official_v2_tools(lane);
+    if !official_tools.is_empty() {
+        let mut existing = std::collections::HashSet::new();
+        if let Some(arr) = payload.get("tools").and_then(Value::as_array) {
+            for t in arr {
+                let name = match lane {
+                    Lane::Chat => t.get("function").and_then(|f| f.get("name")).and_then(Value::as_str),
+                    Lane::Messages | Lane::Responses => t.get("name").and_then(Value::as_str),
+                };
+                if let Some(n) = name {
+                    existing.insert(n.to_string());
+                }
+            }
+        }
+        let target = match payload.get_mut("tools").and_then(Value::as_array_mut) {
+            Some(arr) => arr,
+            None => {
+                payload["tools"] = Value::Array(Vec::new());
+                payload["tools"].as_array_mut().unwrap()
+            }
+        };
+        for tool in official_tools {
+            let name = match lane {
+                Lane::Chat => tool.get("function").and_then(|f| f.get("name")).and_then(Value::as_str),
+                Lane::Messages | Lane::Responses => tool.get("name").and_then(Value::as_str),
+            };
+            if let Some(n) = name {
+                if !existing.contains(n) {
+                    target.push(tool);
+                }
+            }
+        }
+    }
+}
+
+async fn handle_inference(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(mut payload): Json<Value>,
+    lane: Lane,
+) -> Response {
+    if !state.cfg.is_authorized(extract_bearer(&headers)) {
+        return error_response(StatusCode::UNAUTHORIZED, "invalid API key", "authentication_error");
+    }
+    if !payload.is_object() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "request body must be a JSON object",
+            "invalid_request_error",
+        );
+    }
+
+    let model = payload
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if model.is_empty() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "missing required field 'model'",
+            "invalid_request_error",
+        );
+    }
+
+    if payload.get("reasoning_effort").is_none() {
+        if let Some(effort) = state.cfg.reasoning_effort_for(&model) {
+            if effort != "none" && effort != "auto" {
+                payload["reasoning_effort"] = Value::String(effort.to_string());
+            }
+        }
+    }
+
+    inject_official_prompt(&mut payload, lane, &model);
+
+    let _seq = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+    let session_id = headers
+        .get("x-opencode-session")
+        .or_else(|| headers.get("x-opencode-session-id"))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| is_canonical_session_id(s))
+        .map(str::to_string)
+        .unwrap_or_else(mint_canonical_session_id);
+    let child_session_id = headers
+        .get("x-opencode-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| is_canonical_session_id(s))
+        .map(str::to_string)
+        .unwrap_or_else(|| session_id.clone());
+    let project_hex = headers
+        .get("x-opencode-project")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| is_hex40(s))
+        .map(str::to_string)
+        .unwrap_or_else(mint_project_hex);
+
+    let client_wants_stream = payload.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    // OpenCode v2 anonymous free tier expects streaming requests with usage options;
+    // collapse back to JSON below if the downstream caller asked for stream=false.
+    let upstream_stream = matches!(lane, Lane::Chat | Lane::Messages | Lane::Responses);
+    if upstream_stream {
+        payload["stream"] = Value::Bool(true);
+    }
+    if matches!(lane, Lane::Chat) {
+        let mut opts = payload
+            .get("stream_options")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        opts.insert("include_usage".to_string(), Value::Bool(true));
+        payload["stream_options"] = Value::Object(opts);
+    }
+
+    let payload_bytes = match serde_json::to_vec(&payload) {
+        Ok(b) => Bytes::from(b),
+        Err(e) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("serialize request body: {e}"),
+                "server_error",
+            );
+        }
+    };
+    let payload_len = payload_bytes.len();
+    drop(payload);
+
+    let upstream_base = state.cfg.upstream.anonymous.trim_end_matches('/');
+    let url = format!("{upstream_base}{}", lane.path(upstream_base));
+    let (egress_total, _) = state.egress.counts();
+    let max_attempts = if egress_total > 1 {
+        state.cfg.retry.max_attempts.max(16).min(48)
+    } else {
+        state.cfg.retry.max_attempts.max(1)
+    };
+    let total_deadline = Duration::from_secs(state.cfg.retry.timeout_seconds.max(10));
+    let target_header_secs = if payload_len >= 256 * 1024 { 45 } else { 25 };
+    let header_timeout = Duration::from_secs(
+        state
+            .cfg
+            .performance
+            .attempt_timeout_seconds
+            .clamp(10, target_header_secs),
+    );
+    let started = Instant::now();
+
+    let mut last_status = StatusCode::BAD_GATEWAY;
+    let mut last_err = String::new();
+
+    let relay_url = state.cfg.warp.bun_relay_url.trim().trim_end_matches('/').to_string();
+    let use_bun_relay = !relay_url.is_empty() && upstream_base.starts_with("https://opencode.ai/");
+    static RELAY_CLIENT: OnceLock<Client> = OnceLock::new();
+    let relay_client = use_bun_relay.then(|| {
+        RELAY_CLIENT.get_or_init(|| {
+            Client::builder()
+                .connect_timeout(Duration::from_secs(3))
+                .pool_max_idle_per_host(16)
+                .build()
+                .unwrap_or_else(|_| Client::new())
+        })
+    });
+
+    for attempt in 1..=max_attempts {
+        if started.elapsed() >= total_deadline {
+            last_err = "request retry deadline exceeded".to_string();
+            break;
+        }
+        let (proxy_label, mode, client, inflight_guard) = state.egress.next_client();
+        let warp_port = proxy_label
+            .as_deref()
+            .filter(|_| mode == "warp")
+            .and_then(|u| u.rsplit(':').next())
+            .and_then(|p| p.parse::<u16>().ok());
+
+        let mut req_builder = if let (Some(rc), Some(wp)) = (relay_client, warp_port) {
+            let path_part = url
+                .strip_prefix("https://opencode.ai")
+                .unwrap_or("/inference/openai/v1/chat/completions");
+            rc.post(format!("{relay_url}{path_part}"))
+                .header("x-warp-socks-port", wp.to_string())
+        } else {
+            client.post(&url)
+        };
+        req_builder = req_builder
+            .header("Content-Type", "application/json")
+            .header("User-Agent", OPENCODE_V2_USER_AGENT)
+            .header("x-opencode-client", "cli")
+            .header("x-opencode-session", &session_id)
+            .header("x-opencode-session-id", &child_session_id)
+            .header("x-session-affinity", &session_id)
+            .header("X-Session-Id", &session_id)
+            .header("x-opencode-project", &project_hex);
+        // Never send x-opencode-request on v2 /inference (Go upstream.go: rejected with 403 FreeTierError).
+        req_builder = match lane {
+            Lane::Messages => req_builder
+                .header("x-api-key", "public")
+                .header("anthropic-version", "2023-06-01")
+                .header("anthropic-beta", "interleaved-thinking-2025-05-14"),
+            Lane::Chat | Lane::Responses => req_builder.header(header::AUTHORIZATION, "Bearer public"),
+        };
+        let send_fut = req_builder.body(payload_bytes.clone()).send();
+
+        let resp = match tokio::time::timeout(header_timeout, send_fut).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                if let Some(ref p) = proxy_label {
+                    state.egress.mark_cooldown(p, false);
+                }
+                last_err = format!("upstream connect error: {e}");
+                warn!(attempt, model = %model, error = %last_err, "upstream request failed; rotating exit");
+                continue;
+            }
+            Err(_) => {
+                if let Some(ref p) = proxy_label {
+                    state.egress.mark_cooldown(p, false);
+                }
+                last_status = StatusCode::GATEWAY_TIMEOUT;
+                last_err = format!("upstream header timeout after {}s", header_timeout.as_secs());
+                warn!(attempt, model = %model, "upstream header timeout; rotating exit");
+                continue;
+            }
+        };
+
+        let status = resp.status();
+        if status.is_success() {
+            if let Some(ref p) = proxy_label {
+                state.egress.mark_success(p);
+            }
+            let elapsed_ms = started.elapsed().as_millis();
+            info!(
+                status = status.as_u16(),
+                model = %model,
+                mode = %mode,
+                proxy = ?proxy_label,
+                req_bytes = payload_len,
+                stream = client_wants_stream,
+                attempts = attempt,
+                duration_ms = elapsed_ms as u64,
+                "request routed"
+            );
+
+            if client_wants_stream {
+                let mut response_builder = Response::builder().status(status);
+                if let Some(ct) = resp.headers().get(header::CONTENT_TYPE) {
+                    response_builder = response_builder.header(header::CONTENT_TYPE, ct);
+                } else {
+                    response_builder =
+                        response_builder.header(header::CONTENT_TYPE, "text/event-stream");
+                }
+                response_builder = response_builder
+                    .header(header::CACHE_CONTROL, "no-cache")
+                    .header("x-accel-buffering", "no");
+                let stream = resp.bytes_stream().map(move |chunk| {
+                    // Hold the in-flight lease until the SSE stream ends or disconnects.
+                    let _keep = &inflight_guard;
+                    chunk.map_err(|e| std::io::Error::other(e.to_string()))
+                });
+                return response_builder
+                    .body(Body::from_stream(stream))
+                    .unwrap_or_else(|e| {
+                        error_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string(), "server_error")
+                    });
+            }
+
+            let is_sse = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|ct| ct.contains("text/event-stream"));
+            return match resp.bytes().await {
+                Ok(b) => {
+                    if is_sse && matches!(lane, Lane::Chat) {
+                        let txt = String::from_utf8_lossy(&b);
+                        let collapsed = collapse_chat_sse(&txt, &model);
+                        (status, Json(collapsed)).into_response()
+                    } else {
+                        Response::builder()
+                            .status(status)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(Bytes::from(b)))
+                            .unwrap_or_else(|e| {
+                                error_response(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    e.to_string(),
+                                    "server_error",
+                                )
+                            })
+                    }
+                }
+                Err(e) => error_response(
+                    StatusCode::BAD_GATEWAY,
+                    format!("read upstream body: {e}"),
+                    "upstream_error",
+                ),
+            };
+        }
+
+        last_status = status;
+        let err_bytes = resp.bytes().await.unwrap_or_default();
+        let err_text = String::from_utf8_lossy(&err_bytes);
+        let snippet: String = err_text.chars().take(300).collect();
+        last_err = format!("upstream HTTP {}: {}", status.as_u16(), snippet);
+
+        let is_region_error = err_text.contains("RegionError")
+            || err_text.contains("not available in your country")
+            || err_text.contains("region is not supported")
+            || err_text.contains("unsupported_country_region_territory");
+        let retryable =
+            status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() || is_region_error;
+        if retryable {
+            if let Some(ref p) = proxy_label {
+                // Treat RegionError like 429 so the geo-blocked exit cools out of rotation.
+                state
+                    .egress
+                    .mark_cooldown(p, status == StatusCode::TOO_MANY_REQUESTS || is_region_error);
+            }
+            if attempt < max_attempts {
+                let log_err: String = snippet
+                    .replace(['\r', '\n'], " ")
+                    .chars()
+                    .take(200)
+                    .collect();
+                warn!(
+                    attempt,
+                    status = status.as_u16(),
+                    mode = %mode,
+                    proxy = ?proxy_label,
+                    model = %model,
+                    req_bytes = payload_len,
+                    error = %log_err,
+                    "retrying upstream on next exit"
+                );
+                continue;
+            }
+        } else {
+            let log_err: String = snippet
+                .replace(['\r', '\n'], " ")
+                .chars()
+                .take(200)
+                .collect();
+            warn!(
+                status = status.as_u16(),
+                mode = %mode,
+                proxy = ?proxy_label,
+                model = %model,
+                req_bytes = payload_len,
+                error = %log_err,
+                "upstream non-retryable client error"
+            );
+            return error_response(status, last_err, "upstream_error");
+        }
+        break;
+    }
+
+    error_response(last_status, last_err, "upstream_error")
+}

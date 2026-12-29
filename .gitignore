@@ -1,0 +1,11 @@
+/target/
+/dist/
+/.cargo/config.toml
+config.json
+config.rs.json
+*.bak*
+*.log
+*.txt
+!src/assets/opencode_prompt_v2.txt
+.env
+.env.*

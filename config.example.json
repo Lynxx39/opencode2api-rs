@@ -1,0 +1,51 @@
+{
+  "listen": "127.0.0.1:20129",
+  "server_keys": [
+    "<CHANGE_ME>"
+  ],
+  "zen_keys": [],
+  "go_keys": [],
+  "anonymous": true,
+  "warp": {
+    "enabled": true,
+    "proxy_fallback": false,
+    "pool_size": 512,
+    "preload_cap": 512,
+    "max_refill_workers": 8,
+    "stack": "ipv6",
+    "source_ipv6": "",
+    "register_proxy_file": "/etc/opencode2api/vless_proxies.txt",
+    "udp_proxy_file": "/etc/opencode2api/udp_proxies.txt",
+    "bun_relay_url": "http://127.0.0.1:20141"
+  },
+  "proxies": [],
+  "proxyfile": "",
+  "upstream": {
+    "zen": "https://opencode.ai/zen",
+    "go": "https://opencode.ai/zen/go",
+    "anonymous": "https://opencode.ai/inference"
+  },
+  "retry": {
+    "max_attempts": 10,
+    "timeout_seconds": 420
+  },
+  "performance": {
+    "max_idle_conns": 512,
+    "max_idle_conns_per_host": 64,
+    "idle_conn_timeout_seconds": 90,
+    "connect_timeout_seconds": 8,
+    "attempt_timeout_seconds": 180
+  },
+  "models": {
+    "refresh_seconds": 300,
+    "free_only": true
+  },
+  "logging": {
+    "level": "info",
+    "ring_size": 1000
+  },
+  "reasoning": {
+    "effort": "max",
+    "effort_by_model": {}
+  }
+}
