@@ -343,6 +343,14 @@ impl Registrar {
                 let wait = Duration::from_secs(1 << attempt);
                 tokio::time::sleep(wait).await;
             }
+            if !rotate {
+                if let Some(wait) = self.blocked_remaining() {
+                    return Err(RegisterError::Paused {
+                        retry_after: wait,
+                        reason: "Cloudflare rate limit".to_string(),
+                    });
+                }
+            }
             let mut req = client
                 .request(method.clone(), &url)
                 .header("Content-Type", "application/json")

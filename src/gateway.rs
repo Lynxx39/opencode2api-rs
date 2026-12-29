@@ -993,6 +993,9 @@ async fn handle_inference(
             .unwrap_or_default();
         opts.insert("include_usage".to_string(), Value::Bool(true));
         payload["stream_options"] = Value::Object(opts);
+        if payload.get("max_completion_tokens").is_none() && payload.get("max_tokens").is_none() {
+            payload["max_completion_tokens"] = Value::Number(32000.into());
+        }
     }
 
     let payload_bytes = match serde_json::to_vec(&payload) {

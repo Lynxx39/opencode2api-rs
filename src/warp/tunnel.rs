@@ -192,19 +192,111 @@ fn decode_key(s: &str) -> io::Result<[u8; 32]> {
     Ok(out)
 }
 
-/// Spawns a per-exit WireGuard tunnel: SOCKS5 UDP relay -> boringtun -> smoltcp IPv6/IPv4
+enum WarpRelay {
+    Socks5(SocksUdpRelay),
+    Direct(UdpSocket),
+}
+
+impl WarpRelay {
+    async fn send_to(&self, payload: &[u8], target: SocketAddr) -> io::Result<usize> {
+        match self {
+            WarpRelay::Socks5(r) => r.send_to(payload, target).await,
+            WarpRelay::Direct(sock) => sock.send(payload).await,
+        }
+    }
+
+    async fn recv_from_with_scratch(
+        &self,
+        out: &mut [u8],
+        scratch: &mut [u8],
+    ) -> io::Result<(usize, SocketAddr)> {
+        match self {
+            WarpRelay::Socks5(r) => r.recv_from_with_scratch(out, scratch).await,
+            WarpRelay::Direct(sock) => {
+                let n = sock.recv(out).await?;
+                let src = sock.peer_addr().unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
+                Ok((n, src))
+            }
+        }
+    }
+}
+
+async fn resolve_endpoint_candidates(reg: &Registration) -> Vec<SocketAddr> {
+    let mut out: Vec<SocketAddr> = Vec::new();
+    for ep in &reg.endpoints {
+        if let Some(sa) = parse_endpoint(ep) {
+            if !out.contains(&sa) {
+                out.push(sa);
+            }
+            continue;
+        }
+        if let Ok(addrs) = tokio::net::lookup_host(ep).await {
+            for sa in addrs {
+                if !out.contains(&sa) {
+                    out.push(sa);
+                }
+            }
+        }
+    }
+    if let Some(sa) = parse_endpoint(&reg.endpoint) {
+        if !out.contains(&sa) {
+            out.push(sa);
+        }
+    }
+    for fb in ["162.159.192.1:2408", "162.159.193.1:2408"] {
+        if let Ok(sa) = fb.parse::<SocketAddr>() {
+            if !out.contains(&sa) {
+                out.push(sa);
+            }
+        }
+    }
+    out
+}
+
+async fn open_direct_udp(reg: &Registration) -> io::Result<(WarpRelay, SocketAddr)> {
+    let mut candidates = resolve_endpoint_candidates(reg).await;
+    // Prefer IPv4 endpoints first on hosts without outbound IPv6 routing.
+    candidates.sort_by_key(|sa| if sa.is_ipv4() { 0 } else { 1 });
+    let mut last_err = io::Error::new(io::ErrorKind::NotFound, "no usable WARP peer endpoint");
+    for sa in candidates {
+        let bind_addr: SocketAddr = match sa.ip() {
+            IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+            IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+        };
+        match UdpSocket::bind(bind_addr).await {
+            Ok(sock) => match sock.connect(sa).await {
+                Ok(()) => return Ok((WarpRelay::Direct(sock), sa)),
+                Err(e) => last_err = e,
+            },
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+/// Spawns a per-exit WireGuard tunnel: SOCKS5 UDP relay (when `udp_proxy` is `Some`) or
+/// direct UDP `2408` socket (when `udp_proxy` is `None`) -> boringtun -> smoltcp IPv6/IPv4
 /// stack -> local SOCKS5 CONNECT listener. Probes the listener through `/cdn-cgi/trace`
 /// before returning; returns Err (and tears the tunnel down) when the probe fails.
 pub async fn start_exit(
     reg: Registration,
     block: String,
-    udp_proxy: &str,
+    udp_proxy: Option<&str>,
     stack: Stack,
     probe_timeout: Duration,
 ) -> io::Result<StartedExit> {
-    let relay = SocksUdpRelay::connect(udp_proxy, Duration::from_secs(5)).await?;
-    let endpoint = resolve_endpoint(&reg).await?;
-    debug!(proxy = %udp_proxy, %endpoint, block = %block, "WARP tunnel starting");
+    let (relay, endpoint, mode_label) = match udp_proxy {
+        Some(proxy) => {
+            let r = SocksUdpRelay::connect(proxy, Duration::from_secs(5)).await?;
+            let ep = resolve_endpoint(&reg).await?;
+            (WarpRelay::Socks5(r), ep, proxy)
+        }
+        None => {
+            let (r, ep) = open_direct_udp(&reg).await?;
+            (r, ep, "direct-udp")
+        }
+    };
+    debug!(proxy = %mode_label, %endpoint, block = %block, "WARP tunnel starting");
 
     let secret = StaticSecret::from(decode_key(&reg.private_key)?);
     let peer = PublicKey::from(decode_key(&reg.peer_public_key)?);
@@ -781,7 +873,7 @@ async fn read_target(
 #[allow(clippy::too_many_arguments)]
 async fn run_tunnel(
     mut tun: Tunn,
-    relay: SocksUdpRelay,
+    relay: WarpRelay,
     endpoint: SocketAddr,
     mut device: TunDevice,
     mut iface: Interface,
@@ -1037,7 +1129,7 @@ fn handle_event(
 
 async fn send_result(
     res: TunnResult<'_>,
-    relay: &SocksUdpRelay,
+    relay: &WarpRelay,
     endpoint: SocketAddr,
     device: &mut TunDevice,
 ) {

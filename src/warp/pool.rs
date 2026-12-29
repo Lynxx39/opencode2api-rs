@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::Notify;
 use tracing::{info, warn};
 
-const EGRESS_COOLDOWN: Duration = Duration::from_secs(10 * 60);
+const EGRESS_COOLDOWN: Duration = Duration::from_secs(30 * 60);
 const PREFIX48_COOLDOWN: Duration = Duration::from_secs(10 * 60);
 const PREFIX48_429_THRESHOLD: u32 = 4;
 const DRAIN_HARD_CAP: Duration = Duration::from_secs(120);
@@ -392,11 +392,13 @@ impl WarpPool {
         let mut error_backoff_ms: u64 = 0;
 
         // Bring up the per-exit WARP tunnel outside the pool lock; it runs a
-        // WireGuard handshake through the leased SOCKS5 UDP proxy and the local SOCKS
-        // listener is probed via /cdn-cgi/trace before we accept it.
+        // WireGuard handshake through either the leased SOCKS5 UDP proxy or a
+        // direct UDP 2408 socket (when udp_proxy_file is unset) and probes via
+        // /cdn-cgi/trace before we accept it.
+        let direct_udp = udp_lease.is_none() && self.udp_proxy_file.is_none();
         let mut started: Option<std::result::Result<StartedExit, std::io::Error>> = None;
         if let Ok(ref reg) = res {
-            if let Some(ref lease) = udp_lease {
+            if udp_lease.is_some() || direct_udp {
                 let chosen = match self.stack {
                     Stack::Ipv6 => parse_warp_address(&reg.address_v6),
                     Stack::Ipv4 => parse_warp_address(&reg.address_v4),
@@ -414,7 +416,7 @@ impl WarpPool {
                             start_exit(
                                 reg.clone(),
                                 block,
-                                lease.addr(),
+                                udp_lease.as_ref().map(|l| l.addr()),
                                 self.stack,
                                 Duration::from_secs(8),
                             )
@@ -780,9 +782,15 @@ impl WarpPool {
             duplicates_discarded: inner.duplicates_discarded,
             register_errors: inner.register_errors,
             transport_mode: if inner.active.iter().any(|e| e.proxy_url.is_some()) {
-                "warp_socks5_udp_egress"
+                if self.udp_proxy_file.is_none() {
+                    "warp_direct_udp_egress"
+                } else {
+                    "warp_socks5_udp_egress"
+                }
             } else if udp_proxies_loaded > 0 {
                 "socks5_udp_ready_proxy_egress"
+            } else if self.udp_proxy_file.is_none() {
+                "direct_udp_ready_proxy_egress"
             } else {
                 "registration_only_mvp_phase1"
             },
