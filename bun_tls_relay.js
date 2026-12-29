@@ -43,8 +43,19 @@ Bun.serve({
       fwdHeaders[k] = v;
     }
 
-    const body = req.method === "GET" || req.method === "HEAD" ? undefined : await req.arrayBuffer();
+    const rawBody = req.method === "GET" || req.method === "HEAD" ? undefined : await req.arrayBuffer();
     const targetUrl = UPSTREAM_ORIGIN + u.pathname + u.search;
+    let body = rawBody;
+    let usedGzip = false;
+    const hasEncoding = Object.keys(fwdHeaders).some((k) => k.toLowerCase() === "content-encoding");
+    if (rawBody && !hasEncoding && rawBody.byteLength >= 32768) {
+      const gz = Bun.gzipSync(new Uint8Array(rawBody), { level: 1 });
+      if (gz.byteLength < rawBody.byteLength) {
+        body = gz;
+        fwdHeaders["content-encoding"] = "gzip";
+        usedGzip = true;
+      }
+    }
     const opts = {
       method: req.method,
       headers: fwdHeaders,
@@ -57,7 +68,14 @@ Bun.serve({
     }
 
     try {
-      const resp = await fetch(targetUrl, opts);
+      let resp = await fetch(targetUrl, opts);
+      // Safety fallback: if upstream rejects gzipped request body, retry uncompressed once.
+      if (usedGzip && (resp.status === 400 || resp.status === 415 || resp.status === 422)) {
+        const plainHeaders = { ...fwdHeaders };
+        delete plainHeaders["content-encoding"];
+        const retryOpts = { ...opts, headers: plainHeaders, body: rawBody };
+        resp = await fetch(targetUrl, retryOpts);
+      }
       const outHeaders = new Headers();
       const ct = resp.headers.get("content-type");
       if (ct) outHeaders.set("content-type", ct);
