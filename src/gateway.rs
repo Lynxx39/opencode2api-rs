@@ -772,7 +772,13 @@ fn is_title_request(payload: &Value, lane: Lane) -> bool {
         }
     }
     let lower = joined.to_ascii_lowercase();
-    lower.contains("title generator")
+    lower.contains("you name conversations so the user can find them later in a list of past sessions")
+        || lower.contains("you generate a descriptive title for this conversation")
+        || lower.contains("you decide whether the session title still matches the conversation")
+        || lower.contains("reply with a title and nothing else")
+        || lower.contains("reply with a title for it and nothing else")
+        || lower.contains("generate a title for this conversation")
+        || lower.contains("title generator")
         || lower.contains("generate a title")
         || lower.contains("short title")
         || lower.contains("concise title")
@@ -2187,6 +2193,14 @@ mod tests {
             "messages": [{ "role": "system", "content": "Generate a title" }]
         });
         assert!(!is_title_request(&with_tool, Lane::Chat));
+
+        let v2_title = json!({
+            "messages": [
+                { "role": "system", "content": "You name conversations so the user can find them later in a list of past sessions." },
+                { "role": "user", "content": "Debug warp pool cooldown" }
+            ]
+        });
+        assert!(is_title_request(&v2_title, Lane::Chat));
     }
 
     #[test]
