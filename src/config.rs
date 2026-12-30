@@ -66,6 +66,8 @@ pub struct WarpConfig {
     pub udp_proxy_file: String,
     #[serde(default)]
     pub bun_relay_url: String,
+    #[serde(default)]
+    pub cache_file: String,
 }
 
 impl Default for WarpConfig {
@@ -81,6 +83,7 @@ impl Default for WarpConfig {
             register_proxy_file: String::new(),
             udp_proxy_file: String::new(),
             bun_relay_url: String::new(),
+            cache_file: String::new(),
         }
     }
 }

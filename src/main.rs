@@ -126,13 +126,14 @@ async fn main() {
                 std::process::exit(1);
             }
         };
-        match WarpPool::new(
+        match WarpPool::new_with_cache(
             cfg.warp.pool_size,
             cfg.warp.preload_cap,
             cfg.warp.max_refill_workers,
             stack,
             &cfg.warp.register_proxy_file,
             &cfg.warp.udp_proxy_file,
+            &cfg.warp.cache_file,
         ) {
             Ok(pool) => {
                 info!(

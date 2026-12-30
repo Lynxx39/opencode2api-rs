@@ -33,7 +33,7 @@ impl Stack {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[allow(dead_code)]
 pub struct Registration {
     pub id: String,

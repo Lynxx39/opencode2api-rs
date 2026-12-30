@@ -868,6 +868,17 @@ async fn drain_retry_body(resp: reqwest::Response, max_bytes: usize) -> Bytes {
     Bytes::from(out)
 }
 
+fn header_timeout_for_bytes(payload_len: usize, configured_secs: u64) -> Duration {
+    let target_header_secs = if payload_len >= 2 * 1024 * 1024 {
+        120
+    } else if payload_len >= 256 * 1024 {
+        60
+    } else {
+        35
+    };
+    Duration::from_secs(configured_secs.clamp(15, target_header_secs))
+}
+
 fn rewrite_response_model(body: &[u8], requested_model: &str) -> Option<Bytes> {
     if requested_model.is_empty() {
         return None;
@@ -1388,14 +1399,8 @@ async fn handle_inference(
     } else {
         state.cfg.retry.max_attempts.max(1)
     };
-    let target_header_secs = if payload_len >= 256 * 1024 { 60 } else { 35 };
-    let header_timeout = Duration::from_secs(
-        state
-            .cfg
-            .performance
-            .attempt_timeout_seconds
-            .clamp(15, target_header_secs),
-    );
+    let header_timeout =
+        header_timeout_for_bytes(payload_len, state.cfg.performance.attempt_timeout_seconds);
 
     let mut last_status = StatusCode::BAD_GATEWAY;
     let mut last_err = String::new();
@@ -1407,7 +1412,7 @@ async fn handle_inference(
         RELAY_CLIENT.get_or_init(|| {
             Client::builder()
                 .connect_timeout(Duration::from_secs(3))
-                .pool_max_idle_per_host(32)
+                .pool_max_idle_per_host(128)
                 .build()
                 .unwrap_or_else(|_| Client::new())
         })
@@ -2082,5 +2087,13 @@ mod tests {
         assert_eq!(parse_retry_after_secs("999999"), Some(Duration::from_secs(86_400)));
         assert_eq!(parse_retry_after_secs("0"), None);
         assert_eq!(parse_retry_after_secs("Wed, 21 Oct 2015 07:28:00 GMT"), None);
+    }
+
+    #[test]
+    fn header_timeout_scales_with_payload_size() {
+        assert_eq!(header_timeout_for_bytes(1024, 180), Duration::from_secs(35));
+        assert_eq!(header_timeout_for_bytes(512 * 1024, 180), Duration::from_secs(60));
+        assert_eq!(header_timeout_for_bytes(4 * 1024 * 1024, 180), Duration::from_secs(120));
+        assert_eq!(header_timeout_for_bytes(4 * 1024 * 1024, 45), Duration::from_secs(45));
     }
 }

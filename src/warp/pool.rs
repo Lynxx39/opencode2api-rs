@@ -2,7 +2,7 @@ use crate::warp::registrar::{RegisterError, Registrar};
 use crate::warp::tunnel::{start_exit, StartedExit};
 use crate::warp::{egress_block, parse_warp_address, prefix_48, Registration, Stack};
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -119,7 +119,9 @@ pub struct WarpPool {
     stack: Stack,
     registrar: Arc<Registrar>,
     udp_proxy_file: Option<PathBuf>,
+    cache_file: Option<PathBuf>,
     udp_state: Arc<Mutex<UdpProxyState>>,
+    cached_regs: Mutex<VecDeque<Registration>>,
     inner: Mutex<PoolInner>,
     notify: Notify,
 }
@@ -134,6 +136,36 @@ struct UdpProxyState {
     idx: usize,
 }
 
+fn load_registration_cache(path: &std::path::Path, max_entries: usize) -> VecDeque<Registration> {
+    let Ok(bytes) = fs::read(path) else {
+        return VecDeque::new();
+    };
+    let Ok(mut regs) = serde_json::from_slice::<Vec<Registration>>(&bytes) else {
+        return VecDeque::new();
+    };
+    regs.truncate(max_entries);
+    regs.into_iter().collect()
+}
+
+fn save_registration_cache(path: &std::path::Path, regs: &[Registration]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
+    }
+    let tmp = path.with_extension("tmp");
+    let data = serde_json::to_vec(regs)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    fs::write(&tmp, &data)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
 impl WarpPool {
     pub fn new(
         size: usize,
@@ -142,6 +174,18 @@ impl WarpPool {
         stack: Stack,
         proxy_file: &str,
         udp_proxy_file: &str,
+    ) -> Result<Arc<Self>, String> {
+        Self::new_with_cache(size, preload_cap, max_refill_workers, stack, proxy_file, udp_proxy_file, "")
+    }
+
+    pub fn new_with_cache(
+        size: usize,
+        preload_cap: usize,
+        max_refill_workers: usize,
+        stack: Stack,
+        proxy_file: &str,
+        udp_proxy_file: &str,
+        cache_file: &str,
     ) -> Result<Arc<Self>, String> {
         let size = size.max(1).min(512);
         let preload = size.min(preload_cap.max(1)).max(1);
@@ -155,6 +199,21 @@ impl WarpPool {
                 Some(PathBuf::from(t))
             }
         };
+        let cache_pf = {
+            let t = cache_file.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(t))
+            }
+        };
+        let cached_regs = cache_pf
+            .as_deref()
+            .map(|p| load_registration_cache(p, size))
+            .unwrap_or_default();
+        if !cached_regs.is_empty() {
+            info!(count = cached_regs.len(), "loaded cached WARP registrations from disk");
+        }
 
         let pool = Arc::new(Self {
             size,
@@ -163,7 +222,9 @@ impl WarpPool {
             stack,
             registrar,
             udp_proxy_file: udp_pf,
+            cache_file: cache_pf,
             udp_state: Arc::new(Mutex::new(UdpProxyState::default())),
+            cached_regs: Mutex::new(cached_regs),
             inner: Mutex::new(PoolInner {
                 active: Vec::new(),
                 draining: Vec::new(),
@@ -387,7 +448,15 @@ impl WarpPool {
             }
         };
 
-        let res = self.registrar.register().await;
+        let cached_opt = {
+            let mut cache = self.cached_regs.lock().unwrap_or_else(|e| e.into_inner());
+            cache.pop_front()
+        };
+        let from_cache = cached_opt.is_some();
+        let res = match cached_opt {
+            Some(reg) => Ok(reg),
+            None => self.registrar.register().await,
+        };
         let should_continue: bool;
         let mut error_backoff_ms: u64 = 0;
 
@@ -508,6 +577,19 @@ impl WarpPool {
                                     _udp_lease: udp_lease,
                                     started: exit,
                                 });
+                                if !from_cache {
+                                    if let Some(ref cf) = self.cache_file {
+                                        let regs: Vec<Registration> = inner
+                                            .active
+                                            .iter()
+                                            .take(self.size)
+                                            .map(|e| e.reg.clone())
+                                            .collect();
+                                        if let Err(e) = save_registration_cache(cf, &regs) {
+                                            warn!(error = %e, "failed to save WARP registration cache");
+                                        }
+                                    }
+                                }
                                 self.notify.notify_waiters();
                             }
                         }
@@ -847,5 +929,30 @@ mod tests {
         let snap2 = pool.snapshot();
         assert_eq!(snap2.active, 0);
         assert_eq!(snap2.cooling, 1);
+    }
+
+    #[test]
+    fn registration_cache_roundtrips_and_truncates() {
+        let dir = std::env::temp_dir().join(format!("opencode2api_warp_cache_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("regs.json");
+        let mk = |id: &str| Registration {
+            id: id.to_string(),
+            token: "tok".to_string(),
+            private_key: "priv".to_string(),
+            public_key: "pub".to_string(),
+            address_v4: "172.16.0.2/32".to_string(),
+            address_v6: "2606:4700:110::2/128".to_string(),
+            peer_public_key: "peer".to_string(),
+            endpoint: "162.159.192.1:2408".to_string(),
+            endpoints: vec!["162.159.192.1:2408".to_string()],
+        };
+        let regs = vec![mk("d1"), mk("d2"), mk("d3")];
+        save_registration_cache(&path, &regs).unwrap();
+        let loaded = load_registration_cache(&path, 2);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0], regs[0]);
+        assert_eq!(loaded[1], regs[1]);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
