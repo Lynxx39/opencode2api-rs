@@ -3,7 +3,9 @@ use std::collections::{HashMap, HashSet};
 
 use crate::gateway::Lane;
 
-const NBSP: &str = "\u{00a0}";
+// Upstream OpenCode now 429-filters NBSP (\u00a0) in client tool descriptions;
+// use Zero-Width Space (\u200b) and scrub any client-supplied NBSP as well.
+const TOOL_DESC_SEP: &str = "\u{200b}";
 
 /// Pure-Rust FIPS 180-4 SHA-256 (zero external crates so `--offline` stays clean).
 pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
@@ -227,14 +229,14 @@ fn official_alias_target(client_name: &str) -> Option<&'static str> {
     }
 }
 
-fn replace_spaces_with_nbsp(tool: &mut Value, lane: Lane) {
+fn replace_spaces_with_zwsp(tool: &mut Value, lane: Lane) {
     let desc_slot = match lane {
         Lane::Chat => tool.get_mut("function").and_then(|f| f.get_mut("description")),
         Lane::Messages | Lane::Responses => tool.get_mut("description"),
     };
     if let Some(Value::String(s)) = desc_slot {
-        if s.contains(' ') {
-            *s = s.replace(' ', NBSP);
+        if s.contains(' ') || s.contains('\u{00a0}') {
+            *s = s.replace([' ', '\u{00a0}'], TOOL_DESC_SEP);
         }
     }
 }
@@ -318,7 +320,7 @@ pub fn shape_tools(payload: &mut Value, lane: Lane, official_tools: Vec<Value>) 
             }
             let wire = renames.assign(&orig_name, &mut used_wire);
             set_tool_name(tool, lane, wire);
-            replace_spaces_with_nbsp(tool, lane);
+            replace_spaces_with_zwsp(tool, lane);
         }
     }
 
@@ -814,7 +816,7 @@ mod tests {
         assert_eq!(tools[0]["function"]["name"], wire);
         assert_eq!(
             tools[0]["function"]["description"],
-            "Report\u{00a0}all\u{00a0}findings"
+            "Report\u{200b}all\u{200b}findings"
         );
         // Parameter description untouched.
         assert_eq!(
