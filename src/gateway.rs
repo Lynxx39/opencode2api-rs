@@ -48,7 +48,7 @@ fn boot_nonce() -> u64 {
     *BOOT_NONCE.get_or_init(|| rand::random::<u64>())
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub enum Lane {
     Chat,
     Messages,
@@ -868,6 +868,174 @@ async fn drain_retry_body(resp: reqwest::Response, max_bytes: usize) -> Bytes {
     Bytes::from(out)
 }
 
+const STALE_IMAGE_PRUNE_THRESHOLD: usize = 6 * 1024 * 1024;
+const KEEP_RECENT_IMAGES: usize = 20;
+const STALE_IMAGE_PLACEHOLDER: &str = "[earlier image omitted to keep request fast]";
+
+fn base64_image_bytes(block: &Value, lane: Lane) -> Option<usize> {
+    let btype = block.get("type").and_then(Value::as_str)?;
+    match (lane, btype) {
+        (Lane::Chat, "image_url") => {
+            let url = match block.get("image_url") {
+                Some(Value::String(s)) => Some(s.as_str()),
+                Some(Value::Object(o)) => o.get("url").and_then(Value::as_str),
+                _ => None,
+            }?;
+            url.starts_with("data:image/").then_some(url.len())
+        }
+        (Lane::Responses, "input_image") => {
+            let url = match block.get("image_url") {
+                Some(Value::String(s)) => Some(s.as_str()),
+                Some(Value::Object(o)) => o.get("url").and_then(Value::as_str),
+                _ => None,
+            }?;
+            url.starts_with("data:image/").then_some(url.len())
+        }
+        (Lane::Messages, "image") => {
+            let src = block.get("source")?;
+            if src.get("type").and_then(Value::as_str) != Some("base64") {
+                return None;
+            }
+            src.get("data").and_then(Value::as_str).map(|s| s.len())
+        }
+        _ => None,
+    }
+}
+
+fn placeholder_block(lane: Lane) -> Value {
+    match lane {
+        Lane::Responses => json!({ "type": "input_text", "text": STALE_IMAGE_PLACEHOLDER }),
+        Lane::Chat | Lane::Messages => json!({ "type": "text", "text": STALE_IMAGE_PLACEHOLDER }),
+    }
+}
+
+fn count_content_base64_images(val: &Value, lane: Lane) -> usize {
+    let Some(arr) = val.as_array() else {
+        return 0;
+    };
+    let mut total = 0usize;
+    for b in arr {
+        if base64_image_bytes(b, lane).is_some() {
+            total += 1;
+            continue;
+        }
+        let bt = b.get("type").and_then(Value::as_str);
+        if matches!(bt, Some("tool_result") | Some("function_call_output")) {
+            if let Some(nested) = b.get("content") {
+                total += count_content_base64_images(nested, lane);
+            }
+            if let Some(nested) = b.get("output") {
+                total += count_content_base64_images(nested, lane);
+            }
+        }
+    }
+    total
+}
+
+fn count_msg_base64_images(msg: &Value, lane: Lane) -> usize {
+    let mut total = msg
+        .get("content")
+        .map(|c| count_content_base64_images(c, lane))
+        .unwrap_or(0);
+    if matches!(lane, Lane::Responses)
+        && msg.get("type").and_then(Value::as_str) == Some("function_call_output")
+    {
+        if let Some(out) = msg.get("output") {
+            total += count_content_base64_images(out, lane);
+        }
+    }
+    total
+}
+
+fn prune_content_array_keep(val: &mut Value, lane: Lane, keep_tail: &mut usize) -> (usize, usize) {
+    let Some(arr) = val.as_array_mut() else {
+        return (0, 0);
+    };
+    let mut count = 0usize;
+    let mut saved = 0usize;
+    // Walk backward so the newest images inside a single message are always preserved.
+    for b in arr.iter_mut().rev() {
+        if let Some(n) = base64_image_bytes(b, lane) {
+            if *keep_tail > 0 {
+                *keep_tail -= 1;
+            } else {
+                *b = placeholder_block(lane);
+                count += 1;
+                saved += n;
+            }
+            continue;
+        }
+        let bt = b.get("type").and_then(Value::as_str).map(str::to_string);
+        if matches!(bt.as_deref(), Some("tool_result") | Some("function_call_output")) {
+            if let Some(nested) = b.get_mut("output") {
+                let (c, s) = prune_content_array_keep(nested, lane, keep_tail);
+                count += c;
+                saved += s;
+            }
+            if let Some(nested) = b.get_mut("content") {
+                let (c, s) = prune_content_array_keep(nested, lane, keep_tail);
+                count += c;
+                saved += s;
+            }
+        }
+    }
+    (count, saved)
+}
+
+/// Keeps the most recent `keep_recent` base64 images across the conversation PLUS
+/// all images in the last image-bearing turn (even if > `keep_recent`), pruning
+/// only older excess images when `raw_len > threshold_bytes`.
+fn prune_stale_images(
+    payload: &mut Value,
+    lane: Lane,
+    raw_len: usize,
+    threshold_bytes: usize,
+    keep_recent: usize,
+) -> (usize, usize) {
+    if raw_len <= threshold_bytes {
+        return (0, 0);
+    }
+    let key = match lane {
+        Lane::Responses => "input",
+        Lane::Chat | Lane::Messages => "messages",
+    };
+    let Some(items) = payload.get_mut(key).and_then(Value::as_array_mut) else {
+        return (0, 0);
+    };
+    let last_img_idx = items
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| (count_msg_base64_images(m, lane) > 0).then_some(i))
+        .last();
+    let Some(last_idx) = last_img_idx else {
+        return (0, 0);
+    };
+    if last_idx == 0 {
+        return (0, 0);
+    }
+    let last_turn_imgs = count_msg_base64_images(&items[last_idx], lane);
+    let mut keep_tail = keep_recent.saturating_sub(last_turn_imgs);
+    let mut count = 0usize;
+    let mut saved = 0usize;
+    for msg in items.iter_mut().take(last_idx).rev() {
+        if matches!(lane, Lane::Responses)
+            && msg.get("type").and_then(Value::as_str) == Some("function_call_output")
+        {
+            if let Some(out) = msg.get_mut("output") {
+                let (c2, s2) = prune_content_array_keep(out, lane, &mut keep_tail);
+                count += c2;
+                saved += s2;
+            }
+        }
+        if let Some(c) = msg.get_mut("content") {
+            let (c1, s1) = prune_content_array_keep(c, lane, &mut keep_tail);
+            count += c1;
+            saved += s1;
+        }
+    }
+    (count, saved)
+}
+
 fn header_timeout_for_bytes(payload_len: usize, configured_secs: u64) -> Duration {
     let target_header_secs = if payload_len >= 2 * 1024 * 1024 {
         120
@@ -1259,6 +1427,7 @@ async fn handle_inference(
         }
     };
 
+    let raw_len = raw_body.len();
     let mut payload: Value = match serde_json::from_slice(&raw_body) {
         Ok(v) => v,
         Err(e) => {
@@ -1289,6 +1458,24 @@ async fn handle_inference(
             StatusCode::BAD_REQUEST,
             "missing required field 'model'",
             "invalid_request_error",
+        );
+    }
+
+    let (pruned_images, saved_bytes) = prune_stale_images(
+        &mut payload,
+        lane,
+        raw_len,
+        STALE_IMAGE_PRUNE_THRESHOLD,
+        KEEP_RECENT_IMAGES,
+    );
+    if pruned_images > 0 {
+        info!(
+            model = %model,
+            lane = ?lane,
+            pruned_images,
+            saved_bytes,
+            raw_len,
+            "pruned stale base64 images"
         );
     }
 
@@ -2095,5 +2282,109 @@ mod tests {
         assert_eq!(header_timeout_for_bytes(512 * 1024, 180), Duration::from_secs(60));
         assert_eq!(header_timeout_for_bytes(4 * 1024 * 1024, 180), Duration::from_secs(120));
         assert_eq!(header_timeout_for_bytes(4 * 1024 * 1024, 45), Duration::from_secs(45));
+    }
+
+    #[test]
+    fn prune_stale_images_skips_under_threshold() {
+        let mut p = json!({
+            "messages": [
+                { "role": "user", "content": [{ "type": "image_url", "image_url": { "url": "data:image/png;base64,AAA=" } }] },
+                { "role": "user", "content": [{ "type": "image_url", "image_url": { "url": "data:image/png;base64,BBB=" } }] }
+            ]
+        });
+        assert_eq!(
+            prune_stale_images(&mut p, Lane::Chat, STALE_IMAGE_PRUNE_THRESHOLD, STALE_IMAGE_PRUNE_THRESHOLD, KEEP_RECENT_IMAGES),
+            (0, 0)
+        );
+        assert_eq!(p["messages"][0]["content"][0]["type"], "image_url");
+    }
+
+    #[test]
+    fn prune_stale_images_keeps_latest_20_and_prunes_oldest_2() {
+        let mut msgs = Vec::new();
+        for i in 0..22 {
+            let url = format!("data:image/png;base64,IMG{i:02}");
+            msgs.push(json!({
+                "role": "user",
+                "content": [{ "type": "image_url", "image_url": { "url": url } }]
+            }));
+        }
+        msgs.insert(
+            0,
+            json!({
+                "role": "user",
+                "content": [{ "type": "image_url", "image_url": { "url": "https://example.com/keep.png" } }]
+            }),
+        );
+        let mut p = json!({ "messages": msgs });
+        let (cnt, _saved) = prune_stale_images(
+            &mut p,
+            Lane::Chat,
+            7 * 1024 * 1024,
+            STALE_IMAGE_PRUNE_THRESHOLD,
+            KEEP_RECENT_IMAGES,
+        );
+        assert_eq!(cnt, 2);
+        // https URL always kept
+        assert_eq!(p["messages"][0]["content"][0]["image_url"]["url"], "https://example.com/keep.png");
+        // Oldest 2 base64 images pruned
+        assert_eq!(p["messages"][1]["content"][0]["type"], "text");
+        assert_eq!(p["messages"][1]["content"][0]["text"], STALE_IMAGE_PLACEHOLDER);
+        assert_eq!(p["messages"][2]["content"][0]["type"], "text");
+        // Remaining 20 base64 images kept intact
+        for i in 3..23 {
+            assert_eq!(p["messages"][i]["content"][0]["type"], "image_url");
+        }
+    }
+
+    #[test]
+    fn prune_stale_images_single_turn_25_keeps_all() {
+        let parts: Vec<Value> = (0..25)
+            .map(|i| json!({ "type": "image_url", "image_url": { "url": format!("data:image/png;base64,S{i}") } }))
+            .collect();
+        let mut p = json!({ "messages": [{ "role": "user", "content": parts }] });
+        assert_eq!(
+            prune_stale_images(&mut p, Lane::Chat, 8 * 1024 * 1024, STALE_IMAGE_PRUNE_THRESHOLD, KEEP_RECENT_IMAGES),
+            (0, 0)
+        );
+        assert_eq!(p["messages"][0]["content"].as_array().unwrap().len(), 25);
+    }
+
+    #[test]
+    fn prune_stale_images_messages_handles_nested_tool_result() {
+        let mut p = json!({
+            "messages": [
+                { "role": "user", "content": [
+                    { "type": "tool_result", "content": [
+                        { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "XXXX" } }
+                    ]}
+                ]},
+                { "role": "user", "content": [
+                    { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "YYYY" } }
+                ]}
+            ]
+        });
+        let (cnt, saved) = prune_stale_images(&mut p, Lane::Messages, 7 * 1024 * 1024, STALE_IMAGE_PRUNE_THRESHOLD, 1);
+        assert_eq!(cnt, 1);
+        assert_eq!(saved, 4);
+        assert_eq!(p["messages"][0]["content"][0]["content"][0]["type"], "text");
+        assert_eq!(p["messages"][1]["content"][0]["type"], "image");
+    }
+
+    #[test]
+    fn prune_stale_images_responses_handles_function_call_output() {
+        let img1 = "data:image/png;base64,CCCC";
+        let img2 = "data:image/png;base64,DDDD";
+        let mut p = json!({
+            "input": [
+                { "type": "function_call_output", "output": [{ "type": "input_image", "image_url": img1 }] },
+                { "role": "user", "content": [{ "type": "input_image", "image_url": img2 }] }
+            ]
+        });
+        let (cnt, saved) = prune_stale_images(&mut p, Lane::Responses, 7 * 1024 * 1024, STALE_IMAGE_PRUNE_THRESHOLD, 1);
+        assert_eq!(cnt, 1);
+        assert_eq!(saved, img1.len());
+        assert_eq!(p["input"][0]["output"][0]["type"], "input_text");
+        assert_eq!(p["input"][1]["content"][0]["image_url"], img2);
     }
 }
