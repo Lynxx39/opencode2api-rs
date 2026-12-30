@@ -33,7 +33,7 @@ const V2_TOOL_ORDER: &[&str] = &[
     "skill", "subagent", "webfetch", "websearch", "write", "patch",
 ];
 const MAX_CACHED_EGRESS_CLIENTS: usize = 64;
-const COOLDOWN_429: Duration = Duration::from_secs(30 * 60);
+const COOLDOWN_429: Duration = Duration::from_secs(5 * 60);
 const COOLDOWN_ABUSE_403: Duration = Duration::from_secs(15 * 60);
 const COOLDOWN_ERR: Duration = Duration::from_secs(60);
 const MAX_RETRY_AFTER_SECS: u64 = 86_400;
@@ -1038,11 +1038,11 @@ fn prune_stale_images(
 
 fn header_timeout_for_bytes(payload_len: usize, configured_secs: u64) -> Duration {
     let target_header_secs = if payload_len >= 2 * 1024 * 1024 {
-        120
+        65
     } else if payload_len >= 256 * 1024 {
-        60
+        40
     } else {
-        35
+        30
     };
     Duration::from_secs(configured_secs.clamp(15, target_header_secs))
 }
@@ -2278,9 +2278,9 @@ mod tests {
 
     #[test]
     fn header_timeout_scales_with_payload_size() {
-        assert_eq!(header_timeout_for_bytes(1024, 180), Duration::from_secs(35));
-        assert_eq!(header_timeout_for_bytes(512 * 1024, 180), Duration::from_secs(60));
-        assert_eq!(header_timeout_for_bytes(4 * 1024 * 1024, 180), Duration::from_secs(120));
+        assert_eq!(header_timeout_for_bytes(1024, 180), Duration::from_secs(30));
+        assert_eq!(header_timeout_for_bytes(512 * 1024, 180), Duration::from_secs(40));
+        assert_eq!(header_timeout_for_bytes(4 * 1024 * 1024, 180), Duration::from_secs(65));
         assert_eq!(header_timeout_for_bytes(4 * 1024 * 1024, 45), Duration::from_secs(45));
     }
 

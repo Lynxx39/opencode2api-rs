@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::Notify;
 use tracing::{info, warn};
 
-const EGRESS_COOLDOWN: Duration = Duration::from_secs(30 * 60);
+const EGRESS_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 const PREFIX48_COOLDOWN: Duration = Duration::from_secs(10 * 60);
 const PREFIX48_429_THRESHOLD: u32 = 4;
 const DRAIN_HARD_CAP: Duration = Duration::from_secs(120);
