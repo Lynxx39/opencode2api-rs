@@ -33,9 +33,10 @@ const V2_TOOL_ORDER: &[&str] = &[
     "skill", "subagent", "webfetch", "websearch", "write", "patch",
 ];
 const MAX_CACHED_EGRESS_CLIENTS: usize = 64;
-const COOLDOWN_429: Duration = Duration::from_secs(10 * 60);
+const COOLDOWN_429: Duration = Duration::from_secs(30 * 60);
 const COOLDOWN_ABUSE_403: Duration = Duration::from_secs(15 * 60);
 const COOLDOWN_ERR: Duration = Duration::from_secs(60);
+const MAX_RETRY_AFTER_SECS: u64 = 86_400;
 const WARP_EVICT_AFTER_CONSEC_ERRS: u32 = 3;
 const MAX_SESSION_SKEW_MS: u64 = 365 * 24 * 60 * 60 * 1000;
 const SESSION_WINDOW_DAYS: u64 = 30;
@@ -1049,6 +1050,93 @@ fn collapse_chat_sse(sse_text: &str, fallback_model: &str) -> Value {
     obj
 }
 
+/// Formats a Unix epoch timestamp (seconds) as Go's `time.Now().UTC().Format("Mon Jan 02 2006")`.
+fn format_utc_env_date(unix_secs: u64) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    // 1970-01-01 was a Thursday (index 4 where Sun=0..Sat=6).
+    let wday = ((days + 4).rem_euclid(7)) as usize;
+    const WDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    // Howard Hinnant's civil_from_days algorithm.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{} {} {:02} {:04}", WDAYS[wday], MONTHS[(m - 1) as usize], d, year)
+}
+
+fn parse_retry_after_secs(val: &str) -> Option<Duration> {
+    let secs: u64 = val.trim().parse().ok()?;
+    if secs == 0 {
+        return None;
+    }
+    Some(Duration::from_secs(secs.min(MAX_RETRY_AFTER_SECS)))
+}
+
+fn extract_text_content(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(arr) => {
+            let mut out = String::new();
+            for b in arr {
+                if let Some(t) = b.get("text").and_then(Value::as_str) {
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    out.push_str(t);
+                }
+            }
+            out
+        }
+        _ => String::new(),
+    }
+}
+
+/// Folds all `system` and `developer` messages in Chat `messages` into a single
+/// leading `role: "system"` message containing `prompt` (idempotent when
+/// `OPENCODE_PROMPT_MARKER` is already present in string or array content).
+fn fold_system_messages(msgs: &mut Vec<Value>, prompt: &str) {
+    let mut already = false;
+    let mut folded_parts: Vec<String> = Vec::new();
+    let mut rest: Vec<Value> = Vec::with_capacity(msgs.len());
+
+    for m in msgs.drain(..) {
+        let role = m.get("role").and_then(Value::as_str).unwrap_or("");
+        if matches!(role, "system" | "developer") {
+            let text = m.get("content").map(extract_text_content).unwrap_or_default();
+            if text.contains(OPENCODE_PROMPT_MARKER) {
+                already = true;
+            }
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                folded_parts.push(trimmed.to_string());
+            }
+        } else {
+            rest.push(m);
+        }
+    }
+
+    let combined = if already {
+        folded_parts.join("\n\n")
+    } else if folded_parts.is_empty() {
+        prompt.to_string()
+    } else {
+        format!("{prompt}\n\n{}", folded_parts.join("\n\n"))
+    };
+
+    msgs.push(json!({ "role": "system", "content": combined }));
+    msgs.extend(rest);
+}
+
 fn inject_official_prompt(
     payload: &mut Value,
     lane: Lane,
@@ -1057,22 +1145,20 @@ fn inject_official_prompt(
 ) -> crate::toolshape::ToolRenames {
     let api_model = model.strip_prefix("opencode/").unwrap_or(model).trim();
     let model_label = if api_model.is_empty() { "unknown" } else { api_model };
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let today_utc = format_utc_env_date(now_secs);
     let env_block = format!(
-        "You are powered by the model named {model_label}. The exact model ID is opencode/{model_label}\nHere is some useful information about the environment you are running in:\n<env>\n  Working directory: unknown\n  Workspace root folder: unknown\n  Is directory a git repo: unknown\n  Platform: unknown\n</env>\n{OPENCODE_SKILLS}"
+        "You are powered by the model named {model_label}. The exact model ID is opencode/{model_label}\nHere is some useful information about the environment you are running in:\n<env>\n  Working directory: unknown\n  Workspace root folder: unknown\n  Is directory a git repo: unknown\n  Platform: unknown\n  Today's date: {today_utc}\n</env>\n{OPENCODE_SKILLS}"
     );
     let prompt = format!("{OPENCODE_PROMPT_V2}{env_block}");
 
     match lane {
         Lane::Chat => {
             if let Some(msgs) = payload.get_mut("messages").and_then(Value::as_array_mut) {
-                let already = msgs.iter().any(|m| {
-                    m.get("content")
-                        .and_then(Value::as_str)
-                        .is_some_and(|c| c.contains(OPENCODE_PROMPT_MARKER))
-                });
-                if !already {
-                    msgs.insert(0, json!({ "role": "system", "content": prompt }));
-                }
+                fold_system_messages(msgs, &prompt);
             }
         }
         Lane::Messages => {
@@ -1680,6 +1766,11 @@ async fn handle_inference(
         }
 
         last_status = status;
+        let retry_after = resp
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_retry_after_secs);
         let err_bytes = drain_retry_body(resp, RETRY_BODY_DRAIN_BYTES).await;
         let err_text = String::from_utf8_lossy(&err_bytes);
         let safe_err = crate::metrics::redact_secrets(&err_text);
@@ -1753,14 +1844,31 @@ async fn handle_inference(
                     state
                         .egress
                         .mark_cooldown_with_duration(p, COOLDOWN_ABUSE_403, true);
+                } else if status == StatusCode::TOO_MANY_REQUESTS {
+                    let cool_dur = retry_after.map_or(COOLDOWN_429, |ra| ra.max(COOLDOWN_429));
+                    state.egress.mark_cooldown_with_duration(p, cool_dur, true);
                 } else {
                     // Treat RegionError like 429 so the geo-blocked exit cools out of rotation.
-                    state
-                        .egress
-                        .mark_cooldown(p, status == StatusCode::TOO_MANY_REQUESTS || is_region_error);
+                    state.egress.mark_cooldown(p, is_region_error);
                 }
             }
             if attempt < max_attempts {
+                if status == StatusCode::TOO_MANY_REQUESTS && !state.cfg.warp.proxy_fallback {
+                    let (_, cooling_after) = state.egress.counts();
+                    let ready_now = state
+                        .warp_pool
+                        .as_ref()
+                        .map(|p| p.ready_proxies().len())
+                        .unwrap_or(0);
+                    if ready_now == 0 && cooling_after > 0 {
+                        warn!(
+                            attempt,
+                            model = %model,
+                            "no untried WARP exits remaining after 429; stopping retry loop early"
+                        );
+                        break;
+                    }
+                }
                 if status == StatusCode::TOO_MANY_REQUESTS {
                     // Rotate session/project identifiers on 429 so a flagged session
                     // doesn't burn all 48 WARP exits with identical affinity headers.
@@ -1933,5 +2041,46 @@ mod tests {
         let v: Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(v["model"], "alias-model");
         assert!(rewrite_response_model(body, "upstream-real").is_none());
+    }
+
+    #[test]
+    fn format_utc_env_date_matches_known_dates() {
+        // 2026-12-30T00:00:00Z = Wed Dec 30 2026
+        assert_eq!(format_utc_env_date(0), "Thu Jan 01 1970");
+        assert_eq!(format_utc_env_date(1_798_588_800), "Wed Dec 30 2026");
+    }
+
+    #[test]
+    fn fold_system_messages_merges_and_is_idempotent() {
+        let mut msgs = vec![
+            json!({ "role": "developer", "content": "Dev rule" }),
+            json!({ "role": "user", "content": "Hello" }),
+            json!({ "role": "system", "content": [{ "type": "text", "text": "Sys block" }] }),
+        ];
+        fold_system_messages(&mut msgs, "OFFICIAL_PROMPT");
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0]["role"], "system");
+        assert_eq!(msgs[0]["content"], "OFFICIAL_PROMPT\n\nDev rule\n\nSys block");
+        assert_eq!(msgs[1]["role"], "user");
+
+        // Idempotency when OPENCODE_PROMPT_MARKER is already present in array content.
+        let mut already = vec![
+            json!({ "role": "system", "content": [{ "type": "text", "text": OPENCODE_PROMPT_MARKER }] }),
+            json!({ "role": "developer", "content": "Extra" }),
+            json!({ "role": "user", "content": "Ping" }),
+        ];
+        fold_system_messages(&mut already, "OFFICIAL_PROMPT");
+        assert_eq!(already.len(), 2);
+        assert!(!already[0]["content"].as_str().unwrap().starts_with("OFFICIAL_PROMPT"));
+        assert!(already[0]["content"].as_str().unwrap().contains(OPENCODE_PROMPT_MARKER));
+        assert!(already[0]["content"].as_str().unwrap().contains("Extra"));
+    }
+
+    #[test]
+    fn parse_retry_after_secs_clamps_and_rejects_invalid() {
+        assert_eq!(parse_retry_after_secs("120"), Some(Duration::from_secs(120)));
+        assert_eq!(parse_retry_after_secs("999999"), Some(Duration::from_secs(86_400)));
+        assert_eq!(parse_retry_after_secs("0"), None);
+        assert_eq!(parse_retry_after_secs("Wed, 21 Oct 2015 07:28:00 GMT"), None);
     }
 }
