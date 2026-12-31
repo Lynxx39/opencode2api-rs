@@ -11,16 +11,16 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::Notify;
 use tracing::{info, warn};
 
-const EGRESS_COOLDOWN: Duration = Duration::from_secs(5 * 60);
-const PREFIX48_COOLDOWN: Duration = Duration::from_secs(10 * 60);
-const PREFIX48_429_THRESHOLD: u32 = 4;
+const EGRESS_COOLDOWN: Duration = Duration::from_secs(2 * 60);
+const PREFIX48_COOLDOWN: Duration = Duration::from_secs(2 * 60);
+const PREFIX48_429_THRESHOLD: u32 = 12;
 const DRAIN_HARD_CAP: Duration = Duration::from_secs(120);
-const UDP_FAIL_COOLDOWN: Duration = Duration::from_secs(10 * 60);
-const UDP_DUP_COOLDOWN: Duration = Duration::from_secs(3 * 60);
-const UDP_429_COOLDOWN: Duration = Duration::from_secs(3 * 60);
-const REFILL_DUP_BACKOFF_THRESHOLD: usize = 12;
-const REFILL_BACKOFF_BASE: Duration = Duration::from_secs(30);
-const REFILL_BACKOFF_MAX: Duration = Duration::from_secs(120);
+const UDP_FAIL_COOLDOWN: Duration = Duration::from_secs(3 * 60);
+const UDP_DUP_COOLDOWN: Duration = Duration::from_secs(30);
+const UDP_429_COOLDOWN: Duration = Duration::from_secs(30);
+const REFILL_DUP_BACKOFF_THRESHOLD: usize = 32;
+const REFILL_BACKOFF_BASE: Duration = Duration::from_secs(5);
+const REFILL_BACKOFF_MAX: Duration = Duration::from_secs(30);
 
 /// RAII lease for one in-flight HTTP/SSE request against a WARP exit.
 /// Guarantees `active_reqs` decrements even on early client disconnect or panic.

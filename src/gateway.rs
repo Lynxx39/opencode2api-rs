@@ -874,8 +874,8 @@ async fn drain_retry_body(resp: reqwest::Response, max_bytes: usize) -> Bytes {
     Bytes::from(out)
 }
 
-const STALE_IMAGE_PRUNE_THRESHOLD: usize = 6 * 1024 * 1024;
-const KEEP_RECENT_IMAGES: usize = 20;
+const STALE_IMAGE_PRUNE_THRESHOLD: usize = 2 * 1024 * 1024;
+const KEEP_RECENT_IMAGES: usize = 8;
 const STALE_IMAGE_PLACEHOLDER: &str = "[earlier image omitted to keep request fast]";
 
 fn base64_image_bytes(block: &Value, lane: Lane) -> Option<usize> {
@@ -1044,11 +1044,11 @@ fn prune_stale_images(
 
 fn header_timeout_for_bytes(payload_len: usize, configured_secs: u64) -> Duration {
     let target_header_secs = if payload_len >= 2 * 1024 * 1024 {
-        65
+        90
     } else if payload_len >= 256 * 1024 {
-        40
+        65
     } else {
-        30
+        35
     };
     Duration::from_secs(configured_secs.clamp(15, target_header_secs))
 }
@@ -2292,9 +2292,9 @@ mod tests {
 
     #[test]
     fn header_timeout_scales_with_payload_size() {
-        assert_eq!(header_timeout_for_bytes(1024, 180), Duration::from_secs(30));
-        assert_eq!(header_timeout_for_bytes(512 * 1024, 180), Duration::from_secs(40));
-        assert_eq!(header_timeout_for_bytes(4 * 1024 * 1024, 180), Duration::from_secs(65));
+        assert_eq!(header_timeout_for_bytes(1024, 180), Duration::from_secs(35));
+        assert_eq!(header_timeout_for_bytes(512 * 1024, 180), Duration::from_secs(65));
+        assert_eq!(header_timeout_for_bytes(4 * 1024 * 1024, 180), Duration::from_secs(90));
         assert_eq!(header_timeout_for_bytes(4 * 1024 * 1024, 45), Duration::from_secs(45));
     }
 
@@ -2314,7 +2314,7 @@ mod tests {
     }
 
     #[test]
-    fn prune_stale_images_keeps_latest_20_and_prunes_oldest_2() {
+    fn prune_stale_images_keeps_latest_and_prunes_older() {
         let mut msgs = Vec::new();
         for i in 0..22 {
             let url = format!("data:image/png;base64,IMG{i:02}");
@@ -2331,6 +2331,7 @@ mod tests {
             }),
         );
         let mut p = json!({ "messages": msgs });
+        let expected_pruned = 22 - KEEP_RECENT_IMAGES;
         let (cnt, _saved) = prune_stale_images(
             &mut p,
             Lane::Chat,
@@ -2338,15 +2339,16 @@ mod tests {
             STALE_IMAGE_PRUNE_THRESHOLD,
             KEEP_RECENT_IMAGES,
         );
-        assert_eq!(cnt, 2);
+        assert_eq!(cnt, expected_pruned);
         // https URL always kept
         assert_eq!(p["messages"][0]["content"][0]["image_url"]["url"], "https://example.com/keep.png");
-        // Oldest 2 base64 images pruned
-        assert_eq!(p["messages"][1]["content"][0]["type"], "text");
-        assert_eq!(p["messages"][1]["content"][0]["text"], STALE_IMAGE_PLACEHOLDER);
-        assert_eq!(p["messages"][2]["content"][0]["type"], "text");
-        // Remaining 20 base64 images kept intact
-        for i in 3..23 {
+        // Oldest base64 images pruned
+        for i in 1..=expected_pruned {
+            assert_eq!(p["messages"][i]["content"][0]["type"], "text");
+            assert_eq!(p["messages"][i]["content"][0]["text"], STALE_IMAGE_PLACEHOLDER);
+        }
+        // Remaining latest base64 images kept intact
+        for i in (expected_pruned + 1)..23 {
             assert_eq!(p["messages"][i]["content"][0]["type"], "image_url");
         }
     }
